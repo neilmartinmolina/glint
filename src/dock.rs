@@ -1,0 +1,1632 @@
+// Glint, https://github.com/neilmartinmolina/glint
+// Copyright (c) 2026 neilmartinmolina. MIT License, see LICENSE.
+
+//! The dock: a centered bar at the bottom of the main screen with the
+//! start button, pinned and open apps, and what's playing.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config::Config;
+use crate::icons::{self, Icon};
+use crate::media::{self, Command, Now};
+use crate::search::{Act, ACCENT, BG, DIM, LINE, ROW_SEL, TEXT};
+use crate::status::{self, Net, Status};
+use crate::flyouts::{self, Kind};
+use crate::{layout, tray, util};
+
+pub const WM_DOCK_MEDIA: u32 = WM_APP + 10;
+
+const TIMER_REFRESH: usize = 1;
+const TIMER_SLOW: usize = 2;
+const TIMER_ANIM: usize = 3;
+const TIMER_PEEK: usize = 4;
+const TIMER_ZOOM: usize = 5;
+
+/// How long the slide in or out takes.
+const SLIDE: Duration = Duration::from_millis(220);
+
+// Sizes at 100% scale.
+const H: f32 = 48.0;
+const MARGIN: f32 = 8.0;
+const ICON: f32 = 30.0;
+const SLOT: f32 = 40.0;
+const PAD_X: f32 = 12.0;
+const SEP_W: f32 = 17.0;
+const MEDIA_W: f32 = 250.0;
+const BUTTON: f32 = 28.0;
+const STATUS_BTN: f32 = 28.0;
+const CLOCK_W: f32 = 132.0;
+
+/// How a dock app is opened when it has no window.
+#[derive(Clone, Debug)]
+enum Launch {
+    Exe(PathBuf),
+    Shell(String),
+}
+
+#[derive(Clone, Debug)]
+struct AppItem {
+    /// Matches windows to the item: an exe path or "aumid:<id>", lowercase.
+    key: String,
+    name: String,
+    launch: Option<Launch>,
+    /// What to show its icon from (an exe path or shell:AppsFolder\…).
+    icon_target: String,
+    /// Most recent first.
+    windows: Vec<HWND>,
+    pinned: bool,
+    /// How it's written in `pinned =`.
+    pin_value: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Spot {
+    Start,
+    App(usize),
+    Art,
+    Prev,
+    Play,
+    Next,
+    Tray,
+    Clock,
+}
+
+#[derive(Default)]
+struct Geometry {
+    width: i32,
+    start: RECT,
+    apps: Vec<RECT>,
+    seps: Vec<i32>,
+    art: Option<RECT>,
+    text: Option<RECT>,
+    prev: Option<RECT>,
+    play: Option<RECT>,
+    next: Option<RECT>,
+    tray: RECT,
+    clock: RECT,
+}
+
+struct Fonts {
+    title: HFONT,
+    small: HFONT,
+    icon: HFONT,
+    label: HFONT,
+    clock: HFONT,
+}
+
+struct Dock {
+    hwnd: HWND,
+    label: HWND,
+    label_text: String,
+    items: Vec<AppItem>,
+    /// Order running (unpinned) apps first appeared in, so they don't jump.
+    running_order: Vec<String>,
+    icons: HashMap<String, Option<Icon>>,
+    names: HashMap<String, String>,
+    now: Option<Now>,
+    art: Option<Icon>,
+    art_bytes: Option<Vec<u8>>,
+    hover: Option<Spot>,
+    tracking: bool,
+    scale: f32,
+    fonts: Option<Fonts>,
+    enabled: bool,
+    hidden_for_fullscreen: bool,
+    /// The app in front is maximized: the dock slides out of its way.
+    autohidden: bool,
+    /// Mouse at the bottom edge while auto-hidden: show it anyway.
+    peek: bool,
+    anim: Option<Anim>,
+    status: Status,
+    status_ticks: u32,
+    drag: Option<Drag>,
+    config: Option<Config>,
+}
+
+/// An app icon being dragged along the dock.
+#[derive(Clone, Copy)]
+struct Drag {
+    index: usize,
+    start_x: i32,
+    x: i32,
+    y: i32,
+    active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Anim {
+    from: i32,
+    to: i32,
+    start: Instant,
+}
+
+thread_local! {
+    static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
+    static HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
+    /// Whether the app in front was maximized, to spot maximize/restore.
+    static FRONT_ZOOMED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
+    DOCK.with(|d| d.try_borrow_mut().ok().and_then(|mut d| d.as_mut().map(f)))
+}
+
+/// Space to keep free at the bottom of the main screen for a dock of
+/// this size.
+pub fn reserve(size: f32) -> i32 {
+    ((H + 2.0 * MARGIN) * layout::primary_scale() * size).round() as i32
+}
+
+pub fn set_config(cfg: Config) {
+    with(|d| {
+        d.config = Some(cfg);
+    });
+    refresh();
+}
+
+pub fn create(hinst: HINSTANCE) {
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(dock_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: w!("GlintDock"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let lc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(label_proc),
+            hInstance: hinst,
+            lpszClassName: w!("GlintLabel"),
+            ..Default::default()
+        };
+        RegisterClassExW(&lc);
+        let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+        let Ok(hwnd) =
+            CreateWindowExW(ex, w!("GlintDock"), w!("Glint dock"), WS_POPUP, 0, 0, 100, 60, None, None, Some(hinst), None)
+        else {
+            util::log("couldn't create the dock");
+            return;
+        };
+        let label = CreateWindowExW(
+            ex | WS_EX_TRANSPARENT,
+            w!("GlintLabel"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        for h in [hwnd, label] {
+            style_window(h);
+        }
+        DOCK.with(|d| {
+            *d.borrow_mut() = Some(Dock {
+                hwnd,
+                label,
+                label_text: String::new(),
+                items: Vec::new(),
+                running_order: Vec::new(),
+                icons: HashMap::new(),
+                names: HashMap::new(),
+                now: None,
+                art: None,
+                art_bytes: None,
+                hover: None,
+                tracking: false,
+                scale: 0.0,
+                fonts: None,
+                enabled: false,
+                hidden_for_fullscreen: false,
+                autohidden: false,
+                peek: false,
+                anim: None,
+                status: status::read(true, Net::Offline),
+                status_ticks: 0,
+                drag: None,
+                config: None,
+            })
+        });
+        // Watch windows opening, closing, minimizing and taking focus.
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        HOOKS.with(|hooks| {
+            for (a, b) in ranges {
+                let h = SetWinEventHook(a, b, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                hooks.borrow_mut().push(h);
+            }
+        });
+        media::start(hwnd, WM_DOCK_MEDIA);
+    }
+}
+
+unsafe fn style_window(h: HWND) {
+    let dark: u32 = 1;
+    let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const u32).cast(), 4);
+    let round = DWMWCP_ROUND;
+    let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
+    let border = LINE;
+    let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, (&border as *const COLORREF).cast(), 4);
+}
+
+/// Turns the dock on (takeover) or off.
+pub fn set_enabled(on: bool) {
+    let hwnd = with(|d| {
+        d.enabled = on;
+        d.hwnd
+    });
+    let Some(hwnd) = hwnd else { return };
+    unsafe {
+        if on {
+            SetTimer(Some(hwnd), TIMER_SLOW, 2000, None);
+            SetTimer(Some(hwnd), TIMER_ZOOM, 250, None);
+            refresh();
+        } else {
+            for t in [TIMER_SLOW, TIMER_ANIM, TIMER_PEEK, TIMER_ZOOM] {
+                let _ = KillTimer(Some(hwnd), t);
+            }
+            with(|d| d.anim = None);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            hide_label();
+        }
+    }
+}
+
+/// Opens or closes Glint's start menu above the start button (or in the
+/// middle of the screen when the dock is off).
+pub fn toggle_start() {
+    if crate::search::is_visible() {
+        crate::search::hide();
+        return;
+    }
+    let on = with(|d| d.enabled && !d.hidden_for_fullscreen).unwrap_or(false);
+    crate::search::show_at(if on { start_anchor() } else { None });
+    // An auto-hidden dock comes up with its start menu.
+    popups_changed();
+}
+
+/// A popup (start menu, tray) opened or closed: show or tuck the dock.
+pub fn popups_changed() {
+    if let Some(hwnd) = with(|d| d.hwnd) {
+        place(hwnd);
+    }
+}
+
+/// The point the start menu hangs from: above the start button.
+fn start_anchor() -> Option<(i32, i32)> {
+    // Measured from where the dock sits when shown, even if it's tucked away.
+    with(|d| {
+        let g = geometry(d);
+        let (x, shown, _, _) = positions(g.width, d.scale);
+        let cx = x + (g.start.left + g.start.right) / 2;
+        (cx, shown - (MARGIN * d.scale) as i32)
+    })
+}
+
+/// Notices the app in front being maximized or restored. A cheap check a
+/// few times a second; watching every window move system-wide instead
+/// floods Glint with events (each mouse move is one).
+fn check_front_zoom(hwnd: HWND) {
+    let zoomed = unsafe {
+        let fg = GetForegroundWindow();
+        !fg.is_invalid() && IsZoomed(fg).as_bool()
+    };
+    if FRONT_ZOOMED.with(|z| z.replace(zoomed)) != zoomed {
+        refresh();
+    }
+    let _ = hwnd;
+}
+
+unsafe extern "system" fn on_win_event(
+    _: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _: u32,
+    _: u32,
+) {
+    // Only whole top-level windows matter.
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if event != EVENT_SYSTEM_FOREGROUND && GetAncestor(hwnd, GA_ROOT) != hwnd {
+        return;
+    }
+    if let Some((h, on)) = with(|d| (d.hwnd, d.enabled)) {
+        if on {
+            // Coalesce bursts of events into one refresh.
+            SetTimer(Some(h), TIMER_REFRESH, 80, None);
+        }
+    }
+}
+
+// --- Building the item list ----------------------------------------------
+
+fn display_name(target: &str, cache: &mut HashMap<String, String>) -> String {
+    if let Some(n) = cache.get(target) {
+        return n.clone();
+    }
+    if let Some(desc) = file_description(target) {
+        cache.insert(target.to_string(), desc.clone());
+        return desc;
+    }
+    let name = unsafe {
+        use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
+        use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
+        SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(target), None::<&IBindCtx>)
+            .ok()
+            .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY).ok())
+            .and_then(|p| {
+                let s = p.to_string().ok();
+                CoTaskMemFree(Some(p.0 as *const _));
+                s
+            })
+    }
+    .map(|n| n.trim_end_matches(".exe").to_string())
+    .unwrap_or_else(|| {
+        std::path::Path::new(target).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    });
+    cache.insert(target.to_string(), name.clone());
+    name
+}
+
+/// An exe's own name for itself ("Google Chrome" for chrome.exe).
+fn file_description(path: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    if !path.to_lowercase().ends_with(".exe") {
+        return None;
+    }
+    unsafe {
+        let file = HSTRING::from(path);
+        let size = GetFileVersionInfoSizeW(&file, None);
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(&file, None, size, data.as_mut_ptr().cast()).ok()?;
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if !VerQueryValueW(data.as_ptr().cast(), w!("\\VarFileInfo\\Translation"), &mut ptr, &mut len).as_bool() || len < 4 {
+            return None;
+        }
+        let lang = *(ptr as *const u16);
+        let cp = *(ptr as *const u16).add(1);
+        let key = HSTRING::from(format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"));
+        if !VerQueryValueW(data.as_ptr().cast(), &key, &mut ptr, &mut len).as_bool() || len == 0 {
+            return None;
+        }
+        let text = std::slice::from_raw_parts(ptr as *const u16, len as usize);
+        let s = util::from_wide(text).trim().to_string();
+        (!s.is_empty() && s.len() < 60).then_some(s)
+    }
+}
+
+fn pinned_items(cfg: &Config, names: &mut HashMap<String, String>) -> Vec<AppItem> {
+    let mut out = Vec::new();
+    for p in &cfg.pinned {
+        let lower = p.to_lowercase();
+        let (path, name) = match lower.as_str() {
+            "dungaw" => (cfg.dungaw.clone(), Some("Dungaw".to_string())),
+            "pane" => (cfg.pane.clone(), Some("Pane".to_string())),
+            _ => (None, None),
+        };
+        if lower == "dungaw" || lower == "pane" {
+            let Some(path) = path else { continue };
+            let s = path.to_string_lossy().into_owned();
+            out.push(AppItem {
+                key: s.to_lowercase(),
+                name: name.unwrap_or_default(),
+                launch: Some(Launch::Exe(path)),
+                icon_target: s,
+                windows: Vec::new(),
+                pinned: true,
+                pin_value: p.clone(),
+            });
+        } else if let Some(id) = p.strip_prefix(r"shell:AppsFolder\").or_else(|| p.strip_prefix(r"shell:appsfolder\")) {
+            out.push(AppItem {
+                key: format!("aumid:{}", id.to_lowercase()),
+                name: display_name(p, names),
+                launch: Some(Launch::Shell(p.clone())),
+                icon_target: p.clone(),
+                windows: Vec::new(),
+                pinned: true,
+                pin_value: p.clone(),
+            });
+        } else {
+            let path = PathBuf::from(util::expand(p));
+            out.push(AppItem {
+                key: path.to_string_lossy().to_lowercase(),
+                name: display_name(&path.to_string_lossy(), names),
+                launch: Some(Launch::Exe(path.clone())),
+                icon_target: path.to_string_lossy().into_owned(),
+                windows: Vec::new(),
+                pinned: true,
+                pin_value: p.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Rebuilds the item list from the pinned apps and the open windows, then
+/// resizes and repaints. Also steps aside for full-screen apps.
+pub fn refresh() {
+    let Some((cfg, enabled, mut names, mut order)) = with(|d| {
+        (d.config.clone(), d.enabled, std::mem::take(&mut d.names), std::mem::take(&mut d.running_order))
+    }) else {
+        return;
+    };
+    let Some(cfg) = cfg else { return };
+    if !enabled {
+        with(|d| {
+            d.names = names;
+            d.running_order = order;
+        });
+        return;
+    }
+
+    let mut items = pinned_items(&cfg, &mut names);
+    let mut running: Vec<AppItem> = Vec::new();
+    for w in layout::app_windows() {
+        let aumid = icons::window_app_id(w.hwnd).map(|a| a.to_lowercase());
+        let aumid_key = aumid.as_ref().map(|a| format!("aumid:{a}"));
+        let frame_host = w.exe.ends_with("applicationframehost.exe");
+        let found = items
+            .iter_mut()
+            .chain(running.iter_mut())
+            .find(|i| aumid_key.as_deref() == Some(i.key.as_str()) || (!frame_host && i.key == w.exe));
+        if let Some(item) = found {
+            item.windows.push(w.hwnd);
+            continue;
+        }
+        let (key, icon_target, pin_value, launch) = match (&aumid, frame_host) {
+            // Store apps live inside ApplicationFrameHost: go by their app id.
+            (Some(a), true) => {
+                let t = format!(r"shell:AppsFolder\{a}");
+                (format!("aumid:{a}"), t.clone(), t.clone(), Some(Launch::Shell(t)))
+            }
+            (_, true) => continue,
+            _ => (w.exe.clone(), w.exe.clone(), w.exe.clone(), Some(Launch::Exe(PathBuf::from(&w.exe)))),
+        };
+        let name = display_name(&icon_target, &mut names);
+        running.push(AppItem { key, name, launch, icon_target, windows: vec![w.hwnd], pinned: false, pin_value });
+    }
+    // Keep running apps in the order they first showed up.
+    order.retain(|k| running.iter().any(|r| &r.key == k));
+    for r in &running {
+        if !order.contains(&r.key) {
+            order.push(r.key.clone());
+        }
+    }
+    running.sort_by_key(|r| order.iter().position(|k| k == &r.key).unwrap_or(usize::MAX));
+    items.extend(running);
+
+    let scale = layout::primary_scale() * cfg.dock_size;
+    let fg = unsafe { GetForegroundWindow() };
+    let (fullscreen, mut maximized) = front_state(fg);
+    if !cfg.dock_autohide {
+        maximized = false;
+    }
+    FRONT_ZOOMED.with(|z| z.set(maximized));
+
+    // Fonts and icons depend on the screen scale.
+    let missing: Vec<String> = with(|d| {
+        if d.scale != scale || d.fonts.is_none() {
+            d.scale = scale;
+            d.icons.clear();
+            d.art = None;
+            d.art_bytes = None;
+            if let Some(old) = d.fonts.take() {
+                for f in [old.title, old.small, old.icon, old.label, old.clock] {
+                    unsafe {
+                        let _ = DeleteObject(f.into());
+                    }
+                }
+            }
+            d.fonts = Some(make_fonts(scale));
+        }
+        items.iter().map(|i| i.icon_target.clone()).filter(|t| !d.icons.contains_key(&t.to_lowercase())).collect()
+    })
+    .unwrap_or_default();
+    // Loading icons calls into the shell, which may run other messages:
+    // do it without holding the dock's state.
+    let size = (ICON * scale).round() as i32;
+    let loaded: Vec<(String, Option<Icon>)> =
+        missing.into_iter().map(|t| (t.to_lowercase(), icons::load(&t, size))).collect();
+
+    let Some(hwnd) = with(|d| {
+        d.names = names;
+        d.running_order = order;
+        d.icons.extend(loaded);
+        d.items = items;
+        d.hidden_for_fullscreen = fullscreen;
+        if d.autohidden != maximized {
+            d.autohidden = maximized;
+            d.peek = false;
+        }
+        d.hwnd
+    }) else {
+        return;
+    };
+    unsafe {
+        // While auto-hidden, watch for the mouse at the bottom edge.
+        if maximized {
+            SetTimer(Some(hwnd), TIMER_PEEK, 100, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TIMER_PEEK);
+        }
+    }
+    update_media(false);
+    place(hwnd);
+}
+
+/// Re-reads volume, battery and (every few rounds) the network.
+fn update_status() {
+    let Some((ticks, net)) = with(|d| {
+        d.status_ticks = d.status_ticks.wrapping_add(1);
+        (d.status_ticks, d.status.net)
+    }) else {
+        return;
+    };
+    let s = status::read(ticks % 3 == 0, net);
+    with(|d| d.status = s);
+}
+
+fn update_media(repaint: bool) {
+    let now = media::now();
+    let hwnd = with(|d| {
+        let new_bytes = now.as_ref().and_then(|n| n.art.clone());
+        if new_bytes != d.art_bytes {
+            let size = (ICON * d.scale).round() as i32;
+            d.art = new_bytes.as_ref().and_then(|b| media::decode_cover(b, size.max(1)));
+            d.art_bytes = new_bytes;
+        }
+        let shape_changed = d.now.is_some() != now.is_some();
+        d.now = now.clone();
+        (d.hwnd, shape_changed)
+    });
+    if let Some((hwnd, shape_changed)) = hwnd {
+        if shape_changed {
+            place(hwnd);
+        } else if repaint {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+}
+
+/// Whether the app in front is full screen (a game, a video) or maximized
+/// on the main screen.
+fn front_state(fg: HWND) -> (bool, bool) {
+    unsafe {
+        if fg.is_invalid() {
+            return (false, false);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == std::process::id() {
+            return (false, false);
+        }
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != primary {
+            return (false, false);
+        }
+        if IsZoomed(fg).as_bool() {
+            return (false, true);
+        }
+        (layout::is_fullscreen(fg), false)
+    }
+}
+
+/// Where the dock sits when shown and when tucked away below the screen.
+fn positions(width: i32, scale: f32) -> (i32, i32, i32, i32) {
+    let m = layout::primary_monitor_rect();
+    let h = (H * scale).round() as i32;
+    let x = m.left + ((m.right - m.left) - width) / 2;
+    let shown = m.bottom - h - (MARGIN * scale).round() as i32;
+    (x, shown, m.bottom + 2, h)
+}
+
+/// Sizes the dock to its contents, centers it, and slides it in or out.
+fn place(hwnd: HWND) {
+    let popups_open = crate::search::is_visible() || tray::popup_visible() || flyouts::visible();
+    let Some((width, scale, want, anim)) = with(|d| {
+        let want = d.enabled && !d.hidden_for_fullscreen && (!d.autohidden || d.peek || popups_open);
+        (geometry(d).width, d.scale, want, d.anim)
+    }) else {
+        return;
+    };
+    unsafe {
+        let (x, shown, hidden, h) = positions(width, scale);
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let current = if visible { r.top } else { hidden };
+        let target = if want { shown } else { hidden };
+        if !want {
+            hide_label();
+        }
+        if !visible && !want {
+            return;
+        }
+        let moving_there = anim.is_some_and(|a| a.to == target);
+        if current == target && anim.is_none() {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, current, width, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        } else {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, current, width, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if !moving_there {
+                with(|d| d.anim = Some(Anim { from: current, to: target, start: Instant::now() }));
+                SetTimer(Some(hwnd), TIMER_ANIM, 15, None);
+            }
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// One frame of the slide (ease-out).
+fn animate(hwnd: HWND) {
+    let Some(anim) = with(|d| d.anim).flatten() else {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+        }
+        return;
+    };
+    let t = (anim.start.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let y = anim.from + ((anim.to - anim.from) as f32 * ease).round() as i32;
+    unsafe {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+        if t >= 1.0 {
+            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+            with(|d| d.anim = None);
+            if anim.to > anim.from {
+                // Slid out: hide for real.
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+/// While auto-hidden: the mouse at the bottom edge brings the dock up, and
+/// moving away from it lets it slide back down.
+fn peek_tick(hwnd: HWND) {
+    let Some((peek, width, scale)) = with(|d| (d.peek, geometry(d).width, d.scale)) else { return };
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let m = layout::primary_monitor_rect();
+        let (x, shown, _, _) = positions(width, scale);
+        let slack = (24.0 * scale) as i32;
+        let want = if peek {
+            let near = pt.x >= x - slack && pt.x <= x + width + slack && pt.y >= shown - slack && pt.y <= m.bottom;
+            near || crate::search::is_visible() || tray::popup_visible() || flyouts::visible()
+        } else {
+            pt.y >= m.bottom - 2 && pt.x >= m.left && pt.x < m.right
+        };
+        if want != peek {
+            with(|d| d.peek = want);
+            place(hwnd);
+        }
+    }
+}
+
+fn geometry(d: &Dock) -> Geometry {
+    let s = d.scale.max(0.5);
+    let px = |v: f32| (v * s).round() as i32;
+    let h = px(H);
+    let slot = px(SLOT);
+    let icon_top = (h - slot) / 2;
+    let mut g = Geometry::default();
+    let mut x = px(PAD_X);
+    g.start = RECT { left: x, top: icon_top, right: x + slot, bottom: icon_top + slot };
+    x += slot;
+    g.seps.push(x + px(SEP_W) / 2);
+    x += px(SEP_W);
+    for _ in &d.items {
+        g.apps.push(RECT { left: x, top: icon_top, right: x + slot, bottom: icon_top + slot });
+        x += slot;
+    }
+    let show_media = d.config.as_ref().is_none_or(|c| c.dock_media);
+    if d.now.is_some() && show_media {
+        g.seps.push(x + px(SEP_W) / 2);
+        x += px(SEP_W);
+        let art = px(ICON);
+        let top = (h - art) / 2;
+        g.art = Some(RECT { left: x + px(3.0), top, right: x + px(3.0) + art, bottom: top + art });
+        let btn = px(BUTTON);
+        let btn_top = (h - btn) / 2;
+        let end = x + px(MEDIA_W);
+        let next = RECT { left: end - btn, top: btn_top, right: end, bottom: btn_top + btn };
+        let play = RECT { left: next.left - btn, top: btn_top, right: next.left, bottom: btn_top + btn };
+        let prev = RECT { left: play.left - btn, top: btn_top, right: play.left, bottom: btn_top + btn };
+        g.text = Some(RECT { left: x + px(3.0) + art + px(9.0), top: 0, right: prev.left - px(4.0), bottom: h });
+        g.prev = Some(prev);
+        g.play = Some(play);
+        g.next = Some(next);
+        x = end;
+    }
+    // Tray and status, on the right.
+    g.seps.push(x + px(SEP_W) / 2);
+    x += px(SEP_W);
+    let btn = px(STATUS_BTN);
+    let top = (h - btn) / 2;
+    let square = |x: &mut i32, w: i32| {
+        let r = RECT { left: *x, top, right: *x + w, bottom: top + btn };
+        *x += w;
+        r
+    };
+    // ^ holds Wi-Fi, sound, battery and the apps' tray icons.
+    g.tray = square(&mut x, btn);
+    g.clock = square(&mut x, px(CLOCK_W));
+    g.width = x + px(PAD_X);
+    g
+}
+
+fn spot_at(d: &Dock, x: i32, y: i32) -> Option<Spot> {
+    let g = geometry(d);
+    let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    if inside(&g.start) {
+        return Some(Spot::Start);
+    }
+    if let Some(i) = g.apps.iter().position(inside) {
+        return Some(Spot::App(i));
+    }
+    for (r, spot) in [
+        (g.art, Spot::Art),
+        (g.text, Spot::Art),
+        (g.prev, Spot::Prev),
+        (g.play, Spot::Play),
+        (g.next, Spot::Next),
+        (Some(g.tray), Spot::Tray),
+        (Some(g.clock), Spot::Clock),
+    ] {
+        if r.as_ref().is_some_and(inside) {
+            return Some(spot);
+        }
+    }
+    None
+}
+
+// --- Clicks --------------------------------------------------------------
+
+fn click(spot: Spot) {
+    match spot {
+        Spot::Start => toggle_start(),
+        Spot::App(i) => {
+            let Some(item) = with(|d| d.items.get(i).cloned()).flatten() else { return };
+            crate::search::hide();
+            let fg = unsafe { GetForegroundWindow() };
+            if item.windows.is_empty() {
+                launch(&item);
+            } else if let Some(pos) = item.windows.iter().position(|w| *w == fg) {
+                if item.windows.len() > 1 {
+                    // Cycle through the app's windows.
+                    let next = item.windows[(pos + 1) % item.windows.len()];
+                    layout::bring_forward(next);
+                } else {
+                    unsafe {
+                        let _ = ShowWindow(fg, SW_MINIMIZE);
+                    }
+                }
+            } else {
+                layout::bring_forward(item.windows[0]);
+            }
+        }
+        Spot::Prev => media::send(Command::Previous),
+        Spot::Play => media::send(Command::PlayPause),
+        Spot::Next => media::send(Command::Next),
+        Spot::Art => open_player(),
+        Spot::Tray => {
+            let Some((anchor, scale)) = with(|d| {
+                let g = geometry(d);
+                let mut r = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(d.hwnd, &mut r);
+                }
+                let t = g.tray;
+                ((r.left + (t.left + t.right) / 2, r.top - (MARGIN * d.scale) as i32), d.scale)
+            }) else {
+                return;
+            };
+            crate::search::hide();
+            if flyouts::visible() {
+                // A Wi-Fi/sound/battery panel is open over ^: close it.
+                flyouts::hide();
+            } else {
+                tray::toggle_popup(anchor, scale);
+            }
+            repaint();
+        }
+        Spot::Clock => {
+            let Some(anchor) = with(|d| {
+                let g = geometry(d);
+                let mut r = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(d.hwnd, &mut r);
+                }
+                (r.left + (g.clock.left + g.clock.right) / 2, r.top - (MARGIN * d.scale) as i32)
+            }) else {
+                return;
+            };
+            crate::search::hide();
+            tray::hide_popup();
+            flyouts::toggle(Kind::Calendar, anchor);
+            repaint();
+        }
+    }
+}
+
+/// The latest volume / network / battery readings (for the tray popup).
+pub fn status_snapshot() -> Status {
+    with(|d| d.status.clone()).unwrap_or_else(|| status::read(false, Net::Offline))
+}
+
+/// Volume changed from a panel: read it again and repaint.
+pub fn status_changed() {
+    update_status();
+    repaint();
+}
+
+/// Called when an app adds, changes or removes a tray icon.
+pub fn refresh_tray() {
+    if let Some(hwnd) = with(|d| d.hwnd) {
+        place(hwnd);
+    }
+}
+
+fn launch(item: &AppItem) {
+    match &item.launch {
+        Some(Launch::Exe(p)) => {
+            util::run(p, None);
+        }
+        Some(Launch::Shell(t)) => {
+            util::shell_open(t);
+        }
+        None => {}
+    }
+}
+
+/// Brings the playing app forward (or opens it).
+fn open_player() {
+    let Some((app_id, items)) = with(|d| (d.now.as_ref().map(|n| n.app_id.to_lowercase()), d.items.clone())) else {
+        return;
+    };
+    let Some(app_id) = app_id else { return };
+    let aumid_key = format!("aumid:{app_id}");
+    let found = items.iter().find(|i| {
+        !i.windows.is_empty() && (i.key == aumid_key || i.key.ends_with(&format!("\\{app_id}")))
+    });
+    match found {
+        Some(i) => layout::bring_forward(i.windows[0]),
+        None => {
+            util::shell_open(&format!(r"shell:AppsFolder\{app_id}"));
+        }
+    }
+}
+
+const M_NEW: u32 = 1;
+const M_PIN: u32 = 2;
+const M_UNPIN: u32 = 3;
+const M_CLOSE: u32 = 4;
+const M_START_SETTINGS: u32 = 10;
+const M_START_WINDOWS: u32 = 11;
+const M_START_TAKEOVER: u32 = 12;
+const M_START_QUIT: u32 = 13;
+
+fn context_menu(spot: Spot) {
+    let owner = crate::main_window();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add = |id: u32, label: &str, flags: MENU_ITEM_FLAGS| {
+            let _ = AppendMenuW(menu, MF_STRING | flags, id as usize, &HSTRING::from(label));
+        };
+        let item = match spot {
+            Spot::App(i) => with(|d| d.items.get(i).cloned()).flatten(),
+            _ => None,
+        };
+        match spot {
+            Spot::Start => {
+                add(M_START_WINDOWS, "Windows Start menu", MF_ENABLED);
+                add(M_START_SETTINGS, "Settings…", MF_ENABLED);
+                add(M_START_TAKEOVER, "Use the Windows taskbar", MF_ENABLED);
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                add(M_START_QUIT, "Quit Glint", MF_ENABLED);
+            }
+            Spot::App(_) => {
+                let Some(it) = &item else { return };
+                add(0, &it.name, MF_DISABLED);
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                if it.launch.is_some() {
+                    add(M_NEW, if it.windows.is_empty() { "Open" } else { "Open new window" }, MF_ENABLED);
+                }
+                if it.pinned {
+                    add(M_UNPIN, "Remove from dock", MF_ENABLED);
+                } else {
+                    add(M_PIN, "Keep in dock", MF_ENABLED);
+                }
+                if !it.windows.is_empty() {
+                    add(M_CLOSE, if it.windows.len() > 1 { "Close all windows" } else { "Close window" }, MF_ENABLED);
+                }
+            }
+            _ => return,
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, Some(0), owner, None);
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd.0 as u32 {
+            M_NEW => {
+                if let Some(it) = &item {
+                    launch(it);
+                }
+            }
+            M_PIN | M_UNPIN => {
+                if let Some(it) = &item {
+                    set_pinned(it, cmd.0 as u32 == M_PIN);
+                }
+            }
+            M_CLOSE => {
+                if let Some(it) = &item {
+                    for w in &it.windows {
+                        let _ = PostMessageW(Some(*w), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            M_START_WINDOWS => open_windows_start(),
+            M_START_SETTINGS => crate::run(Act::Settings),
+            M_START_TAKEOVER => crate::run(Act::Taskbar),
+            M_START_QUIT => crate::run(Act::Quit),
+            _ => {}
+        }
+    }
+}
+
+/// Presses the Windows key, for Windows' own Start menu.
+fn open_windows_start() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN,
+    };
+    let key = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: VK_LWIN, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, ..Default::default() },
+        },
+    };
+    unsafe {
+        SendInput(&[key(false), key(true)], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// How an app is written in `pinned =`: Dungaw and Pane by name.
+fn pin_name(cfg: &Config, value: &str) -> String {
+    let lower = value.to_lowercase();
+    if cfg.dungaw.as_ref().is_some_and(|p| p.to_string_lossy().to_lowercase() == lower) {
+        "dungaw".into()
+    } else if cfg.pane.as_ref().is_some_and(|p| p.to_string_lossy().to_lowercase() == lower) {
+        "pane".into()
+    } else {
+        value.to_string()
+    }
+}
+
+fn set_pinned(item: &AppItem, pin: bool) {
+    let Some(cfg) = with(|d| d.config.clone()).flatten() else { return };
+    let mut list = cfg.pinned.clone();
+    if pin {
+        list.push(pin_name(&cfg, &item.pin_value));
+    } else {
+        list.retain(|p| !p.eq_ignore_ascii_case(&item.pin_value));
+    }
+    crate::save_setting("pinned", &list.join(" | "));
+}
+
+// --- Dragging to rearrange ------------------------------------------------
+
+/// The slot a dragged app would land in (its index once dropped).
+fn drop_index(d: &Dock, g: &Geometry, x: i32) -> usize {
+    let n = d.items.len();
+    let (Some(first), true) = (g.apps.first(), n > 0) else { return 0 };
+    let slot = (first.right - first.left).max(1);
+    (((x - first.left) as f32 / slot as f32).floor().max(0.0) as usize).min(n - 1)
+}
+
+/// Dragged up off the dock: a pinned app gets removed on release.
+fn removing(d: &Dock, drag: &Drag) -> bool {
+    let off = (H * d.scale * 0.9) as i32;
+    drag.y < -off && d.items.get(drag.index).is_some_and(|i| i.pinned)
+}
+
+/// The app shown in each slot while dragging (None: the gap).
+fn drag_order(d: &Dock, g: &Geometry) -> Option<Vec<Option<usize>>> {
+    let drag = d.drag.filter(|dr| dr.active)?;
+    let mut v: Vec<Option<usize>> = (0..d.items.len()).filter(|&j| j != drag.index).map(Some).collect();
+    if !removing(d, &drag) {
+        v.insert(drop_index(d, g, drag.x).min(v.len()), None);
+    }
+    Some(v)
+}
+
+fn finish_drag(drag: Drag) {
+    let Some((items, target, remove, cfg)) = with(|d| {
+        let g = geometry(d);
+        (d.items.clone(), drop_index(d, &g, drag.x), removing(d, &drag), d.config.clone())
+    }) else {
+        return;
+    };
+    let (Some(cfg), Some(moved)) = (cfg, items.get(drag.index).cloned()) else { return };
+    if remove {
+        set_pinned(&moved, false);
+        return;
+    }
+    let mut order: Vec<AppItem> = items.iter().enumerate().filter(|(j, _)| *j != drag.index).map(|(_, i)| i.clone()).collect();
+    let target = target.min(order.len());
+    let pinned_others = order.iter().filter(|i| i.pinned).count();
+    order.insert(target, moved.clone());
+    // Dropped among the pinned apps: it's kept in the dock from now on.
+    if moved.pinned || target <= pinned_others {
+        let list: Vec<String> = order
+            .iter()
+            .filter(|i| i.pinned || i.key == moved.key)
+            .map(|i| if i.pinned { i.pin_value.clone() } else { pin_name(&cfg, &i.pin_value) })
+            .collect();
+        if list != cfg.pinned {
+            crate::save_setting("pinned", &list.join(" | "));
+        }
+    } else {
+        with(|d| d.running_order = order.iter().filter(|i| !i.pinned).map(|i| i.key.clone()).collect());
+        refresh();
+    }
+}
+
+// --- Hover label ---------------------------------------------------------
+
+fn hover_text(d: &Dock, spot: Spot) -> String {
+    match spot {
+        Spot::Start => "Start".into(),
+        Spot::App(i) => {
+            let Some(it) = d.items.get(i) else { return String::new() };
+            // A single window: its title says more than the app name.
+            if it.windows.len() == 1 {
+                let mut buf = [0u16; 256];
+                let n = unsafe { GetWindowTextW(it.windows[0], &mut buf) } as usize;
+                let title = String::from_utf16_lossy(&buf[..n]);
+                if !title.is_empty() && title != it.name {
+                    return format!("{} \u{2014} {}", it.name, title);
+                }
+            }
+            if it.windows.len() > 1 {
+                return format!("{} ({} windows)", it.name, it.windows.len());
+            }
+            it.name.clone()
+        }
+        Spot::Art => d.now.as_ref().map(|n| format!("Open {}", app_label(&n.app_id))).unwrap_or_default(),
+        Spot::Prev => "Previous".into(),
+        Spot::Play => if d.now.as_ref().is_some_and(|n| n.playing) { "Pause".into() } else { "Play".into() },
+        Spot::Next => "Next".into(),
+        Spot::Tray => "Wi-Fi, sound, battery and tray icons \u{2014} scroll for volume".into(),
+        Spot::Clock => status::long_date(),
+    }
+}
+
+fn app_label(app_id: &str) -> String {
+    let base = app_id.rsplit('!').last().unwrap_or(app_id);
+    let base = base.split('_').next().unwrap_or(base);
+    let base = base.rsplit('.').find(|p| !p.eq_ignore_ascii_case("exe")).unwrap_or(base);
+    base.to_string()
+}
+
+fn show_label(spot: Spot) {
+    let Some((text, cx, top)) = with(|d| {
+        let g = geometry(d);
+        let r = match spot {
+            Spot::Start => g.start,
+            Spot::App(i) => g.apps.get(i).copied().unwrap_or_default(),
+            Spot::Art => g.art.unwrap_or_default(),
+            Spot::Prev => g.prev.unwrap_or_default(),
+            Spot::Play => g.play.unwrap_or_default(),
+            Spot::Next => g.next.unwrap_or_default(),
+            Spot::Tray => g.tray,
+            Spot::Clock => g.clock,
+        };
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(d.hwnd, &mut wr);
+        }
+        (hover_text(d, spot), wr.left + (r.left + r.right) / 2, wr.top)
+    }) else {
+        return;
+    };
+    if text.is_empty() {
+        hide_label();
+    } else {
+        show_label_text(&text, cx, top);
+    }
+}
+
+/// Shows a label centered on `cx`, just above `top` (screen coordinates).
+pub fn show_label_text(text: &str, cx: i32, top: i32) {
+    let Some((label, font, scale)) = with(|d| {
+        d.label_text = text.to_string();
+        (d.label, d.fonts.as_ref().map(|f| f.label), d.scale)
+    }) else {
+        return;
+    };
+    unsafe {
+        let dc = GetDC(Some(label));
+        let old = font.map(|f| SelectObject(dc, f.into()));
+        let mut w: Vec<u16> = text.encode_utf16().collect();
+        let mut m = RECT { left: 0, top: 0, right: (420.0 * scale) as i32, bottom: 0 };
+        DrawTextW(dc, &mut w, &mut m, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if let Some(o) = old {
+            SelectObject(dc, o);
+        }
+        ReleaseDC(Some(label), dc);
+        let lw = (m.right - m.left).min((420.0 * scale) as i32) + (24.0 * scale) as i32;
+        let lh = (26.0 * scale) as i32;
+        let x = cx - lw / 2;
+        let y = top - lh - (8.0 * scale) as i32;
+        let _ = SetWindowPos(label, Some(HWND_TOPMOST), x, y, lw, lh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = InvalidateRect(Some(label), None, false);
+    }
+}
+
+pub fn hide_label_pub() {
+    hide_label();
+}
+
+fn hide_label() {
+    if let Some(label) = with(|d| d.label) {
+        unsafe {
+            let _ = ShowWindow(label, SW_HIDE);
+        }
+    }
+}
+
+// --- Window procedures ---------------------------------------------------
+
+fn mouse_pos(lp: LPARAM) -> (i32, i32) {
+    ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
+}
+
+unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse_pos(lp);
+            if let Some(Spot::App(i)) = with(|d| spot_at(d, x, y)).flatten() {
+                with(|d| d.drag = Some(Drag { index: i, start_x: x, x, y, active: false }));
+                let _ = SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Lost the mouse mid-drag (Alt+Tab, a popup): call it off.
+            if with(|d| d.drag.take().is_some_and(|dr| dr.active)).unwrap_or(false) {
+                hide_label();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE if with(|d| d.drag.is_some()).unwrap_or(false) => {
+            let (x, y) = mouse_pos(lp);
+            let state = with(|d| {
+                let threshold = (6.0 * d.scale) as i32;
+                let dr = d.drag.as_mut()?;
+                dr.x = x;
+                dr.y = y;
+                if !dr.active && (x - dr.start_x).abs() > threshold {
+                    dr.active = true;
+                    d.hover = None;
+                }
+                let dr = *dr;
+                Some((dr.active, removing(d, &dr)))
+            })
+            .flatten();
+            if let Some((true, remove)) = state {
+                if remove {
+                    let mut pt = POINT { x, y };
+                    let _ = ClientToScreen(hwnd, &mut pt);
+                    show_label_text("Release to remove from dock", pt.x, pt.y - 10);
+                } else {
+                    hide_label();
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse_pos(lp);
+            let changed = with(|d| {
+                if !d.tracking {
+                    let mut t = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: d.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut t);
+                    d.tracking = true;
+                }
+                let spot = spot_at(d, x, y);
+                let changed = spot != d.hover;
+                d.hover = spot;
+                (changed, spot)
+            });
+            if let Some((true, spot)) = changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                match spot {
+                    Some(s) => show_label(s),
+                    None => hide_label(),
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with(|d| {
+                d.tracking = false;
+                d.hover = None;
+            });
+            hide_label();
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = mouse_pos(lp);
+            // Take the drag before letting go of the mouse (that sends
+            // WM_CAPTURECHANGED).
+            let drag = with(|d| d.drag.take()).flatten();
+            if drag.is_some() {
+                let _ = ReleaseCapture();
+            }
+            match drag {
+                Some(dr) if dr.active => {
+                    hide_label();
+                    finish_drag(Drag { x, y, ..dr });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                _ => {
+                    if let Some(spot) = with(|d| spot_at(d, x, y)).flatten() {
+                        hide_label();
+                        click(spot);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let (x, y) = mouse_pos(lp);
+            if let Some(Spot::App(i)) = with(|d| spot_at(d, x, y)).flatten() {
+                if let Some(item) = with(|d| d.items.get(i).cloned()).flatten() {
+                    launch(&item);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = mouse_pos(lp);
+            if let Some(spot) = with(|d| spot_at(d, x, y)).flatten() {
+                hide_label();
+                context_menu(spot);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wp.0 {
+                TIMER_ANIM => animate(hwnd),
+                TIMER_PEEK => peek_tick(hwnd),
+                TIMER_ZOOM => check_front_zoom(hwnd),
+                TIMER_REFRESH => {
+                    let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
+                    refresh();
+                }
+                _ => {
+                    update_status();
+                    refresh();
+                    tray::keep_on_top();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // Scroll on the volume icon changes the volume.
+            let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            if with(|d| spot_at(d, pt.x, pt.y)).flatten() == Some(Spot::Tray) {
+                let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                status::change_volume(notches * 0.02);
+                update_status();
+                let v = status_snapshot().volume.unwrap_or(0.0);
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let cx = with(|d| {
+                    let g = geometry(d);
+                    (g.tray.left + g.tray.right) / 2
+                })
+                .unwrap_or(0);
+                show_label_text(&format!("Volume {}%", (v * 100.0).round() as i32), wr.left + cx, wr.top);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_DOCK_MEDIA => {
+            update_media(true);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn label_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            fill(dc, rc, BG);
+            DOCK.with(|d| {
+                if let Ok(d) = d.try_borrow() {
+                    if let Some(d) = d.as_ref() {
+                        if let Some(f) = &d.fonts {
+                            SetBkMode(dc, TRANSPARENT);
+                            text(dc, &d.label_text, rc, f.label, TEXT, DT_CENTER);
+                        }
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// --- Painting ------------------------------------------------------------
+
+fn make_fonts(scale: f32) -> Fonts {
+    let font = |px: f32, weight: i32, face: PCWSTR| unsafe {
+        CreateFontW(
+            -((px * scale).round() as i32),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            crate::gfx::pick_face(face, -((px * scale).round() as i32)))
+    };
+    Fonts {
+        title: font(12.5, 600, w!("Segoe UI")),
+        small: font(11.0, 400, w!("Segoe UI")),
+        icon: font(13.0, 400, w!("Segoe MDL2 Assets")),
+        label: font(12.5, 400, w!("Segoe UI")),
+        clock: font(12.5, 500, w!("Segoe UI")),
+    }
+}
+
+unsafe fn fill(dc: HDC, r: RECT, color: COLORREF) {
+    let b = CreateSolidBrush(color);
+    FillRect(dc, &r, b);
+    let _ = DeleteObject(b.into());
+}
+
+unsafe fn round_fill(dc: HDC, r: RECT, radius: i32, color: COLORREF) {
+    crate::gfx::round_rect(dc, r, radius, color);
+}
+
+unsafe fn text(dc: HDC, s: &str, mut r: RECT, font: HFONT, color: COLORREF, flags: DRAW_TEXT_FORMAT) {
+    SelectObject(dc, font.into());
+    SetTextColor(dc, color);
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    DrawTextW(dc, &mut w, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+/// The Windows logo: four squares.
+unsafe fn windows_logo(dc: HDC, cx: i32, cy: i32, scale: f32, color: COLORREF) {
+    let q = (6.5 * scale).round() as i32;
+    let gap = (1.5 * scale).round().max(1.0) as i32;
+    let left = cx - q - gap / 2 - gap % 2;
+    let top = cy - q - gap / 2 - gap % 2;
+    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let x = left + dx * (q + gap);
+        let y = top + dy * (q + gap);
+        fill(dc, RECT { left: x, top: y, right: x + q, bottom: y + q }, color);
+    }
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let (w, h) = (rc.right, rc.bottom);
+    let mem = CreateCompatibleDC(Some(hdc));
+    let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
+    let old = SelectObject(mem, bmp.into());
+    SetBkMode(mem, TRANSPARENT);
+    fill(mem, rc, BG);
+    let start_open = crate::search::is_visible();
+
+    DOCK.with(|d| {
+        let Ok(d) = d.try_borrow() else { return };
+        let Some(d) = d.as_ref() else { return };
+        let Some(f) = d.fonts.as_ref() else { return };
+        let s = d.scale;
+        let px = |v: f32| (v * s).round() as i32;
+        let g = geometry(d);
+        let hover_bg = |r: RECT| {
+            let inset = px(2.0);
+            round_fill(mem, RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset }, px(9.0), ROW_SEL);
+        };
+
+        // Start button.
+        let start_hot = d.hover == Some(Spot::Start) || start_open;
+        if start_hot {
+            hover_bg(g.start);
+        }
+        windows_logo(
+            mem,
+            (g.start.left + g.start.right) / 2,
+            (g.start.top + g.start.bottom) / 2,
+            s,
+            if start_hot { ACCENT } else { TEXT },
+        );
+
+        for x in &g.seps {
+            fill(mem, RECT { left: *x, top: px(13.0), right: *x + px(1.0).max(1), bottom: h - px(13.0) }, LINE);
+        }
+
+        // Apps.
+        let fg = GetForegroundWindow();
+        let icon_px = px(ICON);
+        let order = drag_order(d, &g).unwrap_or_else(|| (0..d.items.len()).map(Some).collect());
+        let draw_icon = |it: &AppItem, ix: i32, iy: i32| match d.icons.get(&it.icon_target.to_lowercase()).and_then(|i| i.as_ref()) {
+            Some(icon) => icons::draw(mem, icon.bmp, icon.size, ix, iy, icon_px),
+            None => {
+                let box_r = RECT { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px };
+                round_fill(mem, box_r, px(8.0), ROW_SEL);
+                let letter = it.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                text(mem, &letter, box_r, f.title, TEXT, DT_CENTER);
+            }
+        };
+        for (slot, r) in order.iter().zip(&g.apps) {
+            let Some(i) = *slot else { continue };
+            let it = &d.items[i];
+            if d.hover == Some(Spot::App(i)) {
+                hover_bg(*r);
+            }
+            let ix = r.left + (r.right - r.left - icon_px) / 2;
+            let iy = r.top + (r.bottom - r.top - icon_px) / 2 - px(1.0);
+            draw_icon(it, ix, iy);
+            // Open: a dot; in front: an amber bar.
+            if !it.windows.is_empty() {
+                let active = it.windows.contains(&fg);
+                let cx = (r.left + r.right) / 2;
+                let y = r.bottom - px(2.0);
+                let (half, color) = if active { (px(6.0), ACCENT) } else { (px(1.5), DIM) };
+                round_fill(mem, RECT { left: cx - half, top: y - px(1.5), right: cx + half, bottom: y + px(1.5) }, px(3.0), color);
+            }
+        }
+
+        // The app being dragged follows the mouse.
+        if let Some(dr) = d.drag.filter(|dr| dr.active) {
+            if let (Some(it), Some(first)) = (d.items.get(dr.index), g.apps.first()) {
+                let iy = first.top + (first.bottom - first.top - icon_px) / 2 - px(4.0);
+                let iy = if removing(d, &dr) { iy - px(6.0) } else { iy };
+                draw_icon(it, dr.x - icon_px / 2, iy);
+            }
+        }
+
+        // Now playing.
+        if let (Some(now), Some(art_r), Some(text_r)) = (&d.now, g.art, g.text) {
+            if d.hover == Some(Spot::Art) {
+                let pad = px(4.0);
+                round_fill(
+                    mem,
+                    RECT { left: art_r.left - pad, top: art_r.top - pad, right: text_r.right, bottom: art_r.bottom + pad },
+                    px(12.0),
+                    ROW_SEL,
+                );
+            }
+            match &d.art {
+                Some(a) => icons::draw_rounded(mem, a.bmp, a.size, art_r, px(8.0), if d.hover == Some(Spot::Art) { ROW_SEL } else { BG }),
+                None => {
+                    round_fill(mem, art_r, px(8.0), ROW_SEL);
+                    text(mem, "\u{E8D6}", art_r, f.icon, ACCENT, DT_CENTER);
+                }
+            }
+            let mid = (text_r.top + text_r.bottom) / 2;
+            let title = if now.title.is_empty() { "Playing".to_string() } else { now.title.clone() };
+            text(mem, &title, RECT { bottom: mid + px(1.0), top: mid - px(16.0), ..text_r }, f.title, TEXT, DT_LEFT);
+            let sub = if now.artist.is_empty() { app_label(&now.app_id) } else { now.artist.clone() };
+            text(mem, &sub, RECT { top: mid + px(1.0), bottom: mid + px(16.0), ..text_r }, f.small, DIM, DT_LEFT);
+            let buttons = [
+                (g.prev, Spot::Prev, "\u{E892}"),
+                (g.play, Spot::Play, if now.playing { "\u{E769}" } else { "\u{E768}" }),
+                (g.next, Spot::Next, "\u{E893}"),
+            ];
+            for (r, spot, glyph) in buttons {
+                if let Some(r) = r {
+                    let hot = d.hover == Some(spot);
+                    if hot {
+                        hover_bg(r);
+                    }
+                    text(mem, glyph, r, f.icon, if hot { ACCENT } else { TEXT }, DT_CENTER);
+                }
+            }
+        }
+
+        // ^ (Wi-Fi, sound, battery, tray icons) and the clock.
+        let open = tray::popup_visible() || matches!(flyouts::visible_kind(), Some(Kind::Network | Kind::Sound | Kind::Battery));
+        let hot = d.hover == Some(Spot::Tray) || open;
+        if hot {
+            hover_bg(g.tray);
+        }
+        text(mem, "\u{E70E}", g.tray, f.icon, if hot { ACCENT } else { TEXT }, DT_CENTER);
+        let calendar_open = flyouts::visible_kind() == Some(Kind::Calendar);
+        if d.hover == Some(Spot::Clock) || calendar_open {
+            hover_bg(g.clock);
+        }
+        text(mem, &status::clock_text(), g.clock, f.clock, if calendar_open { ACCENT } else { TEXT }, DT_CENTER);
+    });
+
+    let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    let _ = DeleteObject(bmp.into());
+    let _ = DeleteDC(mem);
+    let _ = EndPaint(hwnd, &ps);
+}
+
+/// Repaints (the start button lights up while the start menu is open).
+pub fn repaint() {
+    if let Some(hwnd) = with(|d| d.hwnd) {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}

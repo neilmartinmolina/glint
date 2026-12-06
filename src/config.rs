@@ -1,0 +1,515 @@
+// Glint, https://github.com/neilmartinmolina/glint
+// Copyright (c) 2026 neilmartinmolina. MIT License, see LICENSE.
+
+//! Settings: %APPDATA%\Glint\glint.ini, plain `key = value` lines.
+
+use std::path::PathBuf;
+
+use crate::util;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Layout {
+    /// Pane on the left, Dungaw on the right.
+    Split,
+    Dungaw,
+    Pane,
+    None,
+}
+
+impl Layout {
+    pub fn needs_pane(self) -> bool {
+        matches!(self, Layout::Split | Layout::Pane)
+    }
+    pub fn needs_dungaw(self) -> bool {
+        matches!(self, Layout::Split | Layout::Dungaw)
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Hotkey {
+    pub mods: u32,
+    pub vk: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub dungaw: Option<PathBuf>,
+    pub pane: Option<PathBuf>,
+    pub layout: Layout,
+    pub pane_width: u32,
+    pub gap: i32,
+    /// Glint's dock replaces Windows' taskbar and desktop icons.
+    pub takeover: bool,
+    /// Dock apps: "dungaw", "pane", an exe path, or a shell:AppsFolder\… id.
+    pub pinned: Vec<String>,
+    /// A tap of the Windows key opens Glint's start menu (with takeover on).
+    pub windows_key_glint: bool,
+    /// The dock's size: 0.85 (small), 1.0 (medium) or 1.25 (large).
+    pub dock_size: f32,
+    /// Slide the dock away while the app in front is maximized.
+    pub dock_autohide: bool,
+    /// Show what's playing in the dock.
+    pub dock_media: bool,
+    /// Minimize other windows when Glint starts (the switch to Glint).
+    pub minimize_on_start: bool,
+    /// Close other widget apps when Glint starts, and which ones.
+    pub close_widget_apps: bool,
+    pub close_on_start: Vec<String>,
+    /// Desktop widgets: all on/off, then each one.
+    pub widgets: bool,
+    pub widget_clock: bool,
+    pub widget_weather: bool,
+    pub widget_system: bool,
+    pub widget_media: bool,
+    /// Where each widget was dragged to (screen x, y), by name.
+    pub widget_pos: Vec<(String, (i32, i32))>,
+    /// The weather widget's city, and °F instead of °C.
+    pub weather_city: String,
+    pub weather_fahrenheit: bool,
+    pub start_at_login: bool,
+    pub fast_startup: bool,
+    pub search_url: String,
+    pub hotkey_search: Option<Hotkey>,
+    pub hotkey_arrange: Option<Hotkey>,
+    pub hotkey_taskbar: Option<Hotkey>,
+    /// Lines Glint couldn't use, to tell the user about.
+    pub problems: Vec<String>,
+}
+
+const DEFAULT_FILE: &str = r#"# Glint settings. Save this file, then choose "Reload settings" from
+# Glint's tray icon (or restart Glint).
+
+# Where the apps are. "auto" looks in their usual install folders.
+dungaw = auto
+pane = auto
+
+# What Arrange (Ctrl+Alt+A) puts on screen:
+#   split  = Pane on the left, Dungaw on the right
+#   dungaw = Dungaw full screen
+#   pane   = Pane full screen
+layout = split
+# Pane's share of the screen in the split layout, in percent.
+pane_width = 36
+# Space around and between the windows, in pixels (0 for none).
+gap = 8
+
+# Glint takes over the screen: its dock replaces the Windows taskbar and
+# the desktop icons are hidden. Ctrl+Alt+B switches back and forth, and
+# quitting Glint always brings Windows' own taskbar back.
+takeover = true
+# Apps kept in the dock, in order, separated by |. Use dungaw, pane, a
+# program's path, or right-click an app in the dock and choose "Keep in dock".
+pinned = dungaw | pane
+# What a tap of the Windows key opens while Glint's dock is on: glint (its
+# start menu) or windows (Windows' Start). Win+E, Win+L etc. always work.
+windows_key = glint
+# The dock: small, medium or large; slide away for maximized apps; show
+# what's playing.
+dock_size = medium
+dock_autohide = true
+dock_media = true
+
+# Minimize all windows when Glint starts (and after it updates).
+minimize_on_start = true
+# Close other widget apps when Glint starts (Glint has its own widgets).
+close_widget_apps = true
+close_on_start = Widgets.exe | WidgetService.exe | WidgetBoard.exe | Rainmeter.exe
+
+# Widgets on the desktop. Drag them to move them.
+widgets = true
+widget_clock = true
+widget_weather = true
+widget_system = true
+widget_media = true
+# The weather widget's city (e.g. Singapore, or Cebu City, Philippines),
+# and c or f.
+weather_city =
+weather_units = c
+# Start Glint when you sign in to Windows.
+start_at_login = true
+# Skip Windows' ~10 second wait before startup apps run after sign-in.
+# This applies to all your startup apps, not just Glint.
+fast_startup = false
+
+# Web searches open in Dungaw at this address; {q} becomes what you typed.
+search_url = https://duckduckgo.com/?q={q}
+
+# Hotkeys: combine Ctrl, Alt, Shift, Win with a letter, digit, F1-F24,
+# Space, Enter, Tab or ` (backquote).
+hotkey_search = Ctrl+Space
+hotkey_arrange = Ctrl+Alt+A
+hotkey_taskbar = Ctrl+Alt+B
+"#;
+
+pub fn path() -> PathBuf {
+    util::data_dir().join("glint.ini")
+}
+
+/// Reads the settings, writing the commented default file the first time.
+pub fn load() -> Config {
+    let p = path();
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = std::fs::write(&p, DEFAULT_FILE.replace('\n', "\r\n"));
+            DEFAULT_FILE.to_string()
+        }
+    };
+    parse(&text)
+}
+
+pub fn parse(text: &str) -> Config {
+    let mut c = parse_defaults();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            c.problems.push(format!("line {}: expected key = value", n + 1));
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim().trim_matches('"').to_string();
+        let ok = match key.as_str() {
+            "dungaw" => {
+                c.dungaw = app_path(&value, find_dungaw);
+                c.dungaw.is_some() || value.eq_ignore_ascii_case("auto")
+            }
+            "pane" => {
+                c.pane = app_path(&value, find_pane);
+                c.pane.is_some() || value.eq_ignore_ascii_case("auto")
+            }
+            "layout" => {
+                let l = match value.to_ascii_lowercase().as_str() {
+                    "split" => Some(Layout::Split),
+                    "dungaw" => Some(Layout::Dungaw),
+                    "pane" => Some(Layout::Pane),
+                    "none" | "off" => Some(Layout::None),
+                    _ => None,
+                };
+                l.map(|l| c.layout = l).is_some()
+            }
+            "pane_width" => match value.trim_end_matches('%').parse::<u32>() {
+                Ok(v) if (15..=85).contains(&v) => {
+                    c.pane_width = v;
+                    true
+                }
+                _ => false,
+            },
+            "gap" => match value.trim_end_matches("px").parse::<i32>() {
+                Ok(v) if (0..=64).contains(&v) => {
+                    c.gap = v;
+                    true
+                }
+                _ => false,
+            },
+            // hide_taskbar was v0.1's name for it.
+            "takeover" | "hide_taskbar" => boolean(&value).map(|v| c.takeover = v).is_some(),
+            "windows_key" => match value.to_ascii_lowercase().as_str() {
+                "glint" => {
+                    c.windows_key_glint = true;
+                    true
+                }
+                "windows" => {
+                    c.windows_key_glint = false;
+                    true
+                }
+                _ => false,
+            },
+            "dock_size" => {
+                let v = match value.to_ascii_lowercase().as_str() {
+                    "small" => Some(0.85),
+                    "medium" => Some(1.0),
+                    "large" => Some(1.25),
+                    _ => None,
+                };
+                v.map(|v| c.dock_size = v).is_some()
+            }
+            "dock_autohide" => boolean(&value).map(|v| c.dock_autohide = v).is_some(),
+            "minimize_on_start" => boolean(&value).map(|v| c.minimize_on_start = v).is_some(),
+            "close_widget_apps" => boolean(&value).map(|v| c.close_widget_apps = v).is_some(),
+            "close_on_start" => {
+                c.close_on_start = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+                true
+            }
+            "widgets" => boolean(&value).map(|v| c.widgets = v).is_some(),
+            "widget_clock" => boolean(&value).map(|v| c.widget_clock = v).is_some(),
+            "widget_weather" => boolean(&value).map(|v| c.widget_weather = v).is_some(),
+            "widget_system" => boolean(&value).map(|v| c.widget_system = v).is_some(),
+            "widget_media" => boolean(&value).map(|v| c.widget_media = v).is_some(),
+            k if k.starts_with("widget_pos_") => {
+                let name = k.trim_start_matches("widget_pos_").to_string();
+                c.widget_pos.retain(|(n, _)| *n != name);
+                if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+                    true
+                } else {
+                    let parts: Vec<Option<i32>> = value.split(',').map(|p| p.trim().parse().ok()).collect();
+                    match parts.as_slice() {
+                        [Some(x), Some(y)] => {
+                            c.widget_pos.push((name, (*x, *y)));
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+            }
+            "weather_city" => {
+                c.weather_city = value.clone();
+                true
+            }
+            "weather_units" => match value.to_ascii_lowercase().as_str() {
+                "c" | "celsius" => {
+                    c.weather_fahrenheit = false;
+                    true
+                }
+                "f" | "fahrenheit" => {
+                    c.weather_fahrenheit = true;
+                    true
+                }
+                _ => false,
+            },
+            "dock_media" => boolean(&value).map(|v| c.dock_media = v).is_some(),
+            "pinned" => {
+                c.pinned = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+                true
+            }
+            "start_at_login" => boolean(&value).map(|v| c.start_at_login = v).is_some(),
+            "fast_startup" => boolean(&value).map(|v| c.fast_startup = v).is_some(),
+            "search_url" => {
+                let ok = value.starts_with("http") && value.contains("{q}");
+                if ok {
+                    c.search_url = value.clone();
+                }
+                ok
+            }
+            "hotkey_search" | "hotkey_arrange" | "hotkey_taskbar" => {
+                let off = value.is_empty() || value.eq_ignore_ascii_case("none");
+                let hk = if off { None } else { parse_hotkey(&value) };
+                if off || hk.is_some() {
+                    match key.as_str() {
+                        "hotkey_search" => c.hotkey_search = hk,
+                        "hotkey_arrange" => c.hotkey_arrange = hk,
+                        _ => c.hotkey_taskbar = hk,
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                c.problems.push(format!("line {}: unknown setting {key}", n + 1));
+                true
+            }
+        };
+        if !ok {
+            c.problems.push(format!("line {}: can't use \"{value}\" for {key}", n + 1));
+        }
+    }
+    c
+}
+
+fn parse_defaults() -> Config {
+    Config {
+        dungaw: find_dungaw(),
+        pane: find_pane(),
+        layout: Layout::Split,
+        pane_width: 36,
+        gap: 8,
+        takeover: true,
+        pinned: vec!["dungaw".into(), "pane".into()],
+        windows_key_glint: true,
+        dock_size: 1.0,
+        dock_autohide: true,
+        dock_media: true,
+        minimize_on_start: true,
+        close_widget_apps: true,
+        close_on_start: ["Widgets.exe", "WidgetService.exe", "WidgetBoard.exe", "Rainmeter.exe"].map(String::from).to_vec(),
+        widgets: true,
+        widget_clock: true,
+        widget_weather: true,
+        widget_system: true,
+        widget_media: true,
+        widget_pos: Vec::new(),
+        weather_city: String::new(),
+        weather_fahrenheit: false,
+        start_at_login: true,
+        fast_startup: false,
+        search_url: "https://duckduckgo.com/?q={q}".into(),
+        hotkey_search: parse_hotkey("Ctrl+Space"),
+        hotkey_arrange: parse_hotkey("Ctrl+Alt+A"),
+        hotkey_taskbar: parse_hotkey("Ctrl+Alt+B"),
+        problems: Vec::new(),
+    }
+}
+
+fn boolean(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn app_path(value: &str, auto: fn() -> Option<PathBuf>) -> Option<PathBuf> {
+    if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+        return auto();
+    }
+    let p = PathBuf::from(util::expand(value));
+    p.is_file().then_some(p)
+}
+
+fn local_app_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+}
+
+/// Dungaw's installer (Velopack) keeps the app in %LOCALAPPDATA%\DungawBrowser\current.
+pub fn find_dungaw() -> Option<PathBuf> {
+    let p = local_app_data()?.join(r"DungawBrowser\current\Dungaw.exe");
+    p.is_file().then_some(p)
+}
+
+/// Pane's installer puts it in %LOCALAPPDATA%\Programs\Pane.
+pub fn find_pane() -> Option<PathBuf> {
+    let p = local_app_data()?.join(r"Programs\Pane\pane.exe");
+    p.is_file().then_some(p)
+}
+
+pub const MOD_ALT: u32 = 0x1;
+pub const MOD_CONTROL: u32 = 0x2;
+pub const MOD_SHIFT: u32 = 0x4;
+pub const MOD_WIN: u32 = 0x8;
+
+pub fn parse_hotkey(text: &str) -> Option<Hotkey> {
+    let mut mods = 0;
+    let mut vk = None;
+    for part in text.split('+').map(|p| p.trim().to_ascii_lowercase()) {
+        match part.as_str() {
+            "alt" => mods |= MOD_ALT,
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "windows" | "super" => mods |= MOD_WIN,
+            key => {
+                if vk.is_some() {
+                    return None;
+                }
+                vk = Some(key_code(key)?);
+            }
+        }
+    }
+    let vk = vk?;
+    // A bare key (no modifier) would swallow normal typing.
+    if mods == 0 && !(0x70..=0x87).contains(&vk) {
+        return None;
+    }
+    Some(Hotkey { mods, vk, text: text.trim().to_string() })
+}
+
+fn key_code(key: &str) -> Option<u32> {
+    let k = match key {
+        "space" => 0x20,
+        "enter" | "return" => 0x0D,
+        "tab" => 0x09,
+        "`" | "backquote" | "backtick" | "tilde" => 0xC0,
+        _ if key.len() == 1 => {
+            let c = key.chars().next()?.to_ascii_uppercase();
+            if c.is_ascii_alphanumeric() {
+                c as u32
+            } else {
+                return None;
+            }
+        }
+        _ if key.starts_with('f') => {
+            let n: u32 = key[1..].parse().ok()?;
+            if (1..=24).contains(&n) {
+                0x70 + n - 1
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(k)
+}
+
+/// Search engines offered in settings: (name, address).
+pub const ENGINES: &[(&str, &str)] = &[
+    ("DuckDuckGo", "https://duckduckgo.com/?q={q}"),
+    ("Google", "https://www.google.com/search?q={q}"),
+    ("Bing", "https://www.bing.com/search?q={q}"),
+    ("Brave", "https://search.brave.com/search?q={q}"),
+];
+
+impl Config {
+    pub fn dock_size_name(&self) -> &'static str {
+        if self.dock_size < 0.95 {
+            "small"
+        } else if self.dock_size > 1.1 {
+            "large"
+        } else {
+            "medium"
+        }
+    }
+
+    pub fn layout_name(&self) -> &'static str {
+        match self.layout {
+            Layout::Split => "split",
+            Layout::Dungaw => "dungaw",
+            Layout::Pane => "pane",
+            Layout::None => "none",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_file_parses_cleanly() {
+        let c = parse(DEFAULT_FILE);
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+        assert_eq!(c.layout, Layout::Split);
+        assert_eq!(c.pane_width, 36);
+        assert_eq!(c.hotkey_search.as_ref().unwrap().vk, 0x20);
+        assert!(c.takeover);
+        assert_eq!(c.dock_size_name(), "medium");
+        assert!(c.dock_autohide && c.dock_media);
+        assert_eq!(c.pinned, vec!["dungaw", "pane"]);
+    }
+
+    #[test]
+    fn pinned_list_and_old_names() {
+        let c = parse("pinned = dungaw | C:\\Apps\\x.exe |  | pane\nhide_taskbar = false\n");
+        assert_eq!(c.pinned, vec!["dungaw", "C:\\Apps\\x.exe", "pane"]);
+        assert!(!c.takeover);
+        assert!(c.problems.is_empty());
+    }
+
+    #[test]
+    fn widget_settings() {
+        let c = parse("widget_pos_clock = 100, -20\nweather_city = Cebu City, Philippines\nweather_units = f\nwidget_media = off\n");
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+        assert_eq!(c.widget_pos, vec![("clock".to_string(), (100, -20))]);
+        assert_eq!(c.weather_city, "Cebu City, Philippines");
+        assert!(c.weather_fahrenheit && !c.widget_media);
+    }
+
+    #[test]
+    fn hotkeys() {
+        let h = parse_hotkey("Ctrl+Alt+A").unwrap();
+        assert_eq!((h.mods, h.vk), (MOD_CONTROL | MOD_ALT, 'A' as u32));
+        assert_eq!(parse_hotkey("Win+F2").unwrap().vk, 0x71);
+        assert!(parse_hotkey("A").is_none());
+        assert!(parse_hotkey("Ctrl+Nope").is_none());
+    }
+
+    #[test]
+    fn bad_values_are_reported_and_ignored() {
+        let c = parse("pane_width = 99\nlayout = sideways\nfoo = 1\n");
+        assert_eq!(c.pane_width, 36);
+        assert_eq!(c.layout, Layout::Split);
+        assert_eq!(c.problems.len(), 3);
+    }
+}

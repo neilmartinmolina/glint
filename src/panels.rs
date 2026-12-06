@@ -1,0 +1,1390 @@
+// Glint, https://github.com/neilmartinmolina/glint
+// Copyright (c) 2026 neilmartinmolina. MIT License, see LICENSE.
+
+//! Glint's own windows for people: Settings, the welcome tour, and
+//! What's new after an update. One window, three modes, drawn in Glint's
+//! colors with its own toggles, choices, sliders and buttons. Every change
+//! is saved to glint.ini at once and applied live.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config::{self, Config};
+use crate::search::{Act, ACCENT, BG, DIM, LINE, ROW_SEL, TEXT};
+use crate::util;
+
+const GLINT_KEY: &str = r"Software\Glint";
+pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
+
+/// What changed in this version, for the What's new page.
+const WHATS_NEW: &[&str] = &[
+    "Glint has a home: github.com/neilmartinmolina/glint (Settings \u{203A} About \u{203A} GitHub).",
+    "Glint.exe now carries its name, version and copyright in Windows' file details.",
+];
+
+const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Settings,
+    Welcome,
+    WhatsNew,
+}
+
+const SECTIONS: &[&str] = &["General", "Dock", "Widgets", "Weather", "Windows", "Apps", "Search", "Shortcuts", "About"];
+
+#[derive(Clone, Debug)]
+enum Control {
+    Toggle(bool),
+    /// (label, value) options and the current value.
+    Choice(Vec<(String, String)>, String),
+    Slider { min: i32, max: i32, value: i32, unit: &'static str },
+    Path,
+    Hotkey(String),
+    Button(&'static str),
+    Info,
+    /// A line of text to type: the value and what to show when empty.
+    Text(String, &'static str),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    DefaultBrowser,
+    OpenPane,
+    Arrange,
+    ResetDock,
+    WhatsNew,
+    Tour,
+    SettingsFile,
+    Log,
+    ResetWidgets,
+    GitHub,
+}
+
+#[derive(Clone, Debug)]
+struct Row {
+    key: &'static str,
+    label: String,
+    desc: String,
+    control: Control,
+    action: Option<Action>,
+}
+
+fn row(key: &'static str, label: &str, desc: &str, control: Control) -> Row {
+    Row { key, label: label.into(), desc: desc.into(), control, action: None }
+}
+
+fn button(label: &str, desc: &str, text: &'static str, action: Action) -> Row {
+    Row { key: "", label: label.into(), desc: desc.into(), control: Control::Button(text), action: Some(action) }
+}
+
+fn opts(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+fn hotkey_text(h: &Option<config::Hotkey>) -> String {
+    h.as_ref().map(|h| h.text.clone()).unwrap_or_else(|| "None".into())
+}
+
+fn path_desc(p: &Option<PathBuf>) -> String {
+    match p {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => "Not found. Choose where it's installed.".into(),
+    }
+}
+
+fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
+    match section {
+        0 => vec![
+            row("start_at_login", "Start Glint when you sign in", "Glint's dock and widgets right after sign-in", Control::Toggle(c.start_at_login)),
+            row(
+                "fast_startup",
+                "Start sooner after sign-in",
+                "Skips Windows' ~10 second wait before startup apps (all of them, not just Glint)",
+                Control::Toggle(c.fast_startup),
+            ),
+            row("takeover", "Take over the screen", "Glint's dock replaces the Windows taskbar and desktop icons", Control::Toggle(c.takeover)),
+            row(
+                "minimize_on_start",
+                "Minimize windows when Glint starts",
+                "Every window steps aside as Glint takes over (after updates too)",
+                Control::Toggle(c.minimize_on_start),
+            ),
+            row(
+                "close_widget_apps",
+                "Close other widget apps",
+                "Closes Windows Widgets and Rainmeter when Glint starts",
+                Control::Toggle(c.close_widget_apps),
+            ),
+            row(
+                "windows_key",
+                "Windows key opens",
+                "A tap of the Windows key. Win+E, Win+L and other shortcuts always work.",
+                Control::Choice(
+                    opts(&[("Glint", "glint"), ("Windows Start", "windows")]),
+                    if c.windows_key_glint { "glint" } else { "windows" }.into(),
+                ),
+            ),
+        ],
+        1 => vec![
+            row(
+                "dock_size",
+                "Dock size",
+                "How big the dock and its icons are",
+                Control::Choice(opts(&[("Small", "small"), ("Medium", "medium"), ("Large", "large")]), c.dock_size_name().into()),
+            ),
+            row(
+                "dock_autohide",
+                "Hide for maximized apps",
+                "Slides away while the app in front is maximized; push the mouse to the bottom edge to bring it up",
+                Control::Toggle(c.dock_autohide),
+            ),
+            row("dock_media", "Show what's playing", "Cover, song and controls on the right of the dock", Control::Toggle(c.dock_media)),
+            button(
+                "Kept apps",
+                "Drag icons along the dock to rearrange them; drag one up off the dock to remove it",
+                "Reset to Dungaw and Pane",
+                Action::ResetDock,
+            ),
+        ],
+        2 => vec![
+            row("widgets", "Show widgets on the desktop", "Drag them anywhere; Glint remembers where", Control::Toggle(c.widgets)),
+            row("widget_clock", "Clock & calendar", "The time, the date and the week ahead", Control::Toggle(c.widget_clock)),
+            row("widget_weather", "Weather", "Now and the next four days, for your city", Control::Toggle(c.widget_weather)),
+            row("widget_system", "System", "CPU, memory, disk and network use", Control::Toggle(c.widget_system)),
+            row("widget_media", "Now playing", "Cover, song and controls", Control::Toggle(c.widget_media)),
+            button("Positions", "Put every widget back in the top-right corner", "Reset", Action::ResetWidgets),
+        ],
+        3 => vec![
+            row(
+                "weather_city",
+                "City",
+                "For example Singapore, or Cebu City, Philippines",
+                Control::Text(c.weather_city.clone(), "Type your city"),
+            ),
+            row(
+                "weather_units",
+                "Temperature",
+                "Weather from Open-Meteo, updated every 30 minutes",
+                Control::Choice(opts(&[("\u{00B0}C", "c"), ("\u{00B0}F", "f")]), if c.weather_fahrenheit { "f" } else { "c" }.into()),
+            ),
+        ],
+        4 => vec![
+            row(
+                "layout",
+                "Arrange shows",
+                "What Arrange (Ctrl+Alt+A) opens and puts in place",
+                Control::Choice(opts(&[("Side by side", "split"), ("Dungaw", "dungaw"), ("Pane", "pane")]), c.layout_name().into()),
+            ),
+            row(
+                "pane_width",
+                "Pane's share",
+                "How much of the screen Pane gets when side by side",
+                Control::Slider { min: 20, max: 70, value: c.pane_width as i32, unit: "%" },
+            ),
+            row("gap", "Space between windows", "Around and between Pane and Dungaw", Control::Slider { min: 0, max: 24, value: c.gap, unit: " px" }),
+            button("Arrange now", "Put Pane and Dungaw side by side again", "Arrange", Action::Arrange),
+        ],
+        5 => vec![
+            row("dungaw", "Dungaw", &path_desc(&c.dungaw), Control::Path),
+            row("pane", "Pane", &path_desc(&c.pane), Control::Path),
+            button(
+                "Open links in Dungaw",
+                "Opens Windows' Default apps: choose Dungaw for HTTP and HTTPS",
+                "Default apps…",
+                Action::DefaultBrowser,
+            ),
+            button("Open folders in Pane", "In Pane, open About and turn on Default file manager", "Open Pane", Action::OpenPane),
+        ],
+        6 => {
+            let mut engines = opts(config::ENGINES);
+            if !config::ENGINES.iter().any(|(_, u)| *u == c.search_url) {
+                engines.push(("Custom".into(), c.search_url.clone()));
+            }
+            vec![row("search_url", "Search the web with", "Where searches from the start menu open, in Dungaw", Control::Choice(engines, c.search_url.clone()))]
+        }
+        7 => vec![
+            row("hotkey_search", "Search", "Opens search anywhere", Control::Hotkey(hotkey_text(&c.hotkey_search))),
+            row("hotkey_arrange", "Arrange Pane and Dungaw", "Opens and places them side by side", Control::Hotkey(hotkey_text(&c.hotkey_arrange))),
+            row(
+                "hotkey_taskbar",
+                "Switch dock and taskbar",
+                "Between Glint's dock and the Windows taskbar",
+                Control::Hotkey(hotkey_text(&c.hotkey_taskbar)),
+            ),
+        ],
+        _ => vec![
+            row("", &format!("Glint {}", util::version()), "\u{00A9} 2026 neilmartinmolina \u{00B7} MIT License", Control::Info),
+            button("GitHub", "github.com/neilmartinmolina/glint: source, issues and releases", "Open", Action::GitHub),
+            button("What's new", "The changes in this version", "Show", Action::WhatsNew),
+            button("Welcome tour", "The short introduction from the first start", "Start tour", Action::Tour),
+            button("Settings file", "Everything here is saved in glint.ini", "Open", Action::SettingsFile),
+            button("Log", "What Glint did, for when something goes wrong", "Open", Action::Log),
+        ],
+    }
+}
+
+/// The tour's pages: title, paragraphs, and (on the setup page) rows.
+fn welcome_page(page: usize, c: &Config) -> (&'static str, Vec<&'static str>, Vec<Row>) {
+    match page {
+        0 => (
+            "Welcome to Glint",
+            vec![
+                "Glint puts Dungaw, for the web, and Pane, for your files, first on your PC.",
+                "It's one small program that uses a few MB of memory. The next pages take a minute.",
+                "Made by neilmartinmolina \u{00B7} github.com/neilmartinmolina/glint",
+            ],
+            vec![],
+        ),
+        1 => (
+            "Your dock",
+            vec![
+                "The Windows logo, or a tap of the Windows key, opens the start menu: search for anything.",
+                "Click an app to bring it forward, click again to minimize. Right-click to keep it in the dock. Drag icons to rearrange them.",
+                "On the right: what's playing; ^ with Wi-Fi, sound, battery and your tray icons; and the clock, which opens a calendar.",
+                "When an app is maximized the dock slides away. Push the mouse to the bottom edge to bring it back.",
+            ],
+            vec![],
+        ),
+        2 => (
+            "Search anything",
+            vec![
+                "Press Ctrl+Space, or open the start menu, and type.",
+                "Apps by name or initials (vsc). Folders by path: type C:\\ and press Tab to complete. A site like github.com. Anything else searches the web.",
+                "Type lock, restart or shut down for those too.",
+            ],
+            vec![],
+        ),
+        3 => (
+            "Make it yours",
+            vec!["You can change these and more in Settings any time."],
+            vec![
+                row("takeover", "Take over the screen", "Glint's dock replaces the Windows taskbar", Control::Toggle(c.takeover)),
+                row(
+                    "windows_key",
+                    "Windows key opens",
+                    "Win+E and other shortcuts always work",
+                    Control::Choice(
+                        opts(&[("Glint", "glint"), ("Windows Start", "windows")]),
+                        if c.windows_key_glint { "glint" } else { "windows" }.into(),
+                    ),
+                ),
+                row("start_at_login", "Start Glint when you sign in", "", Control::Toggle(c.start_at_login)),
+                button("Open links in Dungaw", "Choose Dungaw for HTTP and HTTPS", "Default apps…", Action::DefaultBrowser),
+            ],
+        ),
+        _ => (
+            "You're set",
+            vec![
+                "Settings are in the start button's right-click menu and in the tray icon's menu.",
+                "Ctrl+Alt+B switches between Glint's dock and the Windows taskbar any time, and quitting Glint always brings the taskbar back.",
+            ],
+            vec![],
+        ),
+    }
+}
+const PAGES: usize = 5;
+
+// --- Window state ----------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Section(usize),
+    Control(usize),
+    Option(usize, usize),
+    PathChange(usize),
+    PathAuto(usize),
+    Back,
+    Next,
+    Skip,
+}
+
+struct Fonts {
+    title: HFONT,
+    head: HFONT,
+    body: HFONT,
+    small: HFONT,
+}
+
+struct Panel {
+    hwnd: HWND,
+    mode: Mode,
+    section: usize,
+    page: usize,
+    hover: Option<Hit>,
+    tracking: bool,
+    /// A slider being dragged: (row, value shown).
+    slider: Option<(usize, i32)>,
+    /// A shortcut being recorded: its row.
+    capture: Option<usize>,
+    capture_hint: Option<&'static str>,
+    /// A text box being typed in: its row and the edit control.
+    editing: Option<(usize, HWND)>,
+    edit_brush: HBRUSH,
+    fonts: Option<(f32, Fonts)>,
+}
+
+/// Posted by the text box: wparam 1 = save, 0 = cancel.
+const WM_EDIT_DONE: u32 = WM_APP + 30;
+
+thread_local! {
+    static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Panel) -> R) -> Option<R> {
+    PANEL.with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.as_mut().map(f)))
+}
+
+pub fn register(hinst: HINSTANCE) {
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc_),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: LoadIconW(Some(hinst), PCWSTR(1 as _)).unwrap_or_default(),
+            lpszClassName: w!("GlintPanel"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+}
+
+/// Opens (or switches) the window to `mode`.
+pub fn open(mode: Mode) {
+    let existing = with(|p| {
+        p.mode = mode;
+        p.page = 0;
+        p.capture = None;
+        p.hwnd
+    });
+    if mode != Mode::Settings {
+        util::reg_set_string(GLINT_KEY, "SeenVersion", &util::version());
+    }
+    let hwnd = match existing {
+        Some(h) => h,
+        None => match create(mode) {
+            Some(h) => h,
+            None => return,
+        },
+    };
+    unsafe {
+        let _ = SetWindowTextW(hwnd, &HSTRING::from(title(mode)));
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        util::force_foreground(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+pub fn is_open() -> bool {
+    with(|p| unsafe { IsWindowVisible(p.hwnd).as_bool() }).unwrap_or(false)
+}
+
+/// At start: the tour the first time, What's new after an update.
+pub fn open_on_start() {
+    if util::reg_get_dword(GLINT_KEY, "WelcomeDone") != Some(1) {
+        open(Mode::Welcome);
+    } else if util::reg_get_string(GLINT_KEY, "SeenVersion") != Some(util::version()) {
+        open(Mode::WhatsNew);
+    }
+}
+
+fn title(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Settings => "Glint settings",
+        Mode::Welcome => "Welcome to Glint",
+        Mode::WhatsNew => "What's new in Glint",
+    }
+}
+
+fn create(mode: Mode) -> Option<HWND> {
+    unsafe {
+        let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?.into();
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("GlintPanel"),
+            &HSTRING::from(title(mode)),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            100,
+            100,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .ok()?;
+        // Dark title bar in Glint's colors (Windows 11).
+        let dark: u32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), (&dark as *const u32).cast(), 4);
+        let caption = BG;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(35), (&caption as *const COLORREF).cast(), 4);
+        let text_color = TEXT;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(36), (&text_color as *const COLORREF).cast(), 4);
+        PANEL.with(|p| {
+            *p.borrow_mut() = Some(Panel {
+                hwnd,
+                mode,
+                section: 0,
+                page: 0,
+                hover: None,
+                tracking: false,
+                slider: None,
+                capture: None,
+                capture_hint: None,
+                editing: None,
+                edit_brush: CreateSolidBrush(ROW_SEL),
+                fonts: None,
+            })
+        });
+        // Size the client area for this screen's scale, centered.
+        let dpi = GetDpiForWindow(hwnd);
+        let s = dpi as f32 / 96.0;
+        let mut r = RECT { left: 0, top: 0, right: (820.0 * s) as i32, bottom: (560.0 * s) as i32 };
+        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
+        let m = crate::layout::primary_monitor_rect();
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let _ = SetWindowPos(hwnd, None, m.left + (m.right - m.left - w) / 2, m.top + (m.bottom - m.top - h) / 2, w, h, SWP_NOZORDER);
+        Some(hwnd)
+    }
+}
+
+// --- Layout --------------------------------------------------------------
+
+struct Layout {
+    scale: f32,
+    w: i32,
+    h: i32,
+    content_left: i32,
+    content_right: i32,
+    rows_top: i32,
+}
+
+const ROW_H: f32 = 64.0;
+
+fn layout(hwnd: HWND, mode: Mode) -> Layout {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    let px = |v: f32| (v * scale).round() as i32;
+    let sidebar = if mode == Mode::Settings { px(190.0) } else { 0 };
+    Layout {
+        scale,
+        w: rc.right,
+        h: rc.bottom,
+        content_left: sidebar + px(32.0),
+        content_right: rc.right - px(32.0),
+        rows_top: if mode == Mode::Settings { px(88.0) } else { px(196.0) },
+    }
+}
+
+/// The current rows (settings section or the tour's setup page).
+fn current_rows(p: &Panel, c: &Config) -> Vec<Row> {
+    match p.mode {
+        Mode::Settings => settings_rows(p.section, c),
+        Mode::Welcome => welcome_page(p.page, c).2,
+        Mode::WhatsNew => Vec::new(),
+    }
+}
+
+fn row_rect(l: &Layout, i: usize) -> RECT {
+    let px = |v: f32| (v * l.scale).round() as i32;
+    let top = l.rows_top + i as i32 * px(ROW_H + 6.0);
+    RECT { left: l.content_left, top, right: l.content_right, bottom: top + px(ROW_H) }
+}
+
+/// The control's own rectangle(s) on the right of a row.
+fn control_rects(l: &Layout, r: RECT, control: &Control, dc: Option<(HDC, HFONT)>) -> Vec<RECT> {
+    let px = |v: f32| (v * l.scale).round() as i32;
+    let right = r.right - px(16.0);
+    let mid = (r.top + r.bottom) / 2;
+    let pill = |w: i32, h: i32, right: i32| RECT { left: right - w, top: mid - h / 2, right, bottom: mid + h / 2 };
+    match control {
+        Control::Toggle(_) => vec![pill(px(44.0), px(24.0), right)],
+        Control::Choice(options, _) => {
+            // Each option as wide as its text.
+            let mut rects = Vec::new();
+            let mut x = right;
+            for (label, _) in options.iter().rev() {
+                let w = text_width(dc, label) + px(24.0);
+                rects.push(pill(w, px(30.0), x));
+                x -= w + px(4.0);
+            }
+            rects.reverse();
+            rects
+        }
+        Control::Slider { .. } => vec![pill(px(200.0), px(24.0), right - px(56.0))],
+        Control::Path => {
+            let auto = pill(px(64.0), px(30.0), right);
+            let change = pill(px(92.0), px(30.0), auto.left - px(6.0));
+            vec![change, auto]
+        }
+        Control::Hotkey(text) => {
+            let w = (text_width(dc, text) + px(28.0)).max(px(150.0));
+            vec![pill(w, px(30.0), right)]
+        }
+        Control::Button(text) => vec![pill(text_width(dc, text) + px(32.0), px(32.0), right)],
+        Control::Info => vec![],
+        Control::Text(..) => vec![pill(px(240.0), px(32.0), right)],
+    }
+}
+
+fn text_width(dc: Option<(HDC, HFONT)>, s: &str) -> i32 {
+    let Some((dc, font)) = dc else { return s.chars().count() as i32 * 8 };
+    unsafe {
+        let old = SelectObject(dc, font.into());
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        let mut r = RECT::default();
+        DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
+        r.right - r.left
+    }
+}
+
+fn nav_rects(l: &Layout) -> (RECT, RECT, RECT) {
+    let px = |v: f32| (v * l.scale).round() as i32;
+    let bottom = l.h - px(28.0);
+    let next = RECT { left: l.w - px(32.0) - px(130.0), top: bottom - px(38.0), right: l.w - px(32.0), bottom };
+    let back = RECT { left: next.left - px(10.0) - px(96.0), top: next.top, right: next.left - px(10.0), bottom };
+    let skip = RECT { left: px(32.0), top: next.top, right: px(32.0) + px(110.0), bottom };
+    (back, next, skip)
+}
+
+fn hit_test(hwnd: HWND, x: i32, y: i32) -> Option<Hit> {
+    let c = crate::cfg();
+    let (mode, section) = with(|p| (p.mode, p.section))?;
+    let l = layout(hwnd, mode);
+    let px = |v: f32| (v * l.scale).round() as i32;
+    let pt = POINT { x, y };
+    let inside = |r: &RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+    if mode == Mode::Settings && x < px(190.0) {
+        let i = ((y - px(72.0)) / px(40.0)).max(-1);
+        return (i >= 0 && (i as usize) < SECTIONS.len()).then_some(Hit::Section(i as usize));
+    }
+    if mode != Mode::Settings {
+        let (back, next, skip) = nav_rects(&l);
+        let page = with(|p| p.page).unwrap_or(0);
+        if inside(&next) {
+            return Some(Hit::Next);
+        }
+        if mode == Mode::Welcome && page > 0 && inside(&back) {
+            return Some(Hit::Back);
+        }
+        if (mode == Mode::Welcome && page + 1 < PAGES) || mode == Mode::WhatsNew {
+            if inside(&skip) {
+                return Some(Hit::Skip);
+            }
+        }
+    }
+    let rows = with(|p| current_rows(p, &c)).unwrap_or_default();
+    let _ = section;
+    let fonts = with(|p| p.fonts.as_ref().map(|f| f.1.body)).flatten();
+    let dc = unsafe { GetDC(Some(hwnd)) };
+    let mut hit = None;
+    for (i, r) in rows.iter().enumerate() {
+        let rr = row_rect(&l, i);
+        let rects = control_rects(&l, rr, &r.control, fonts.map(|f| (dc, f)));
+        match &r.control {
+            Control::Choice(..) => {
+                if let Some(o) = rects.iter().position(inside) {
+                    hit = Some(Hit::Option(i, o));
+                }
+            }
+            Control::Path => {
+                if rects.first().is_some_and(inside) {
+                    hit = Some(Hit::PathChange(i));
+                } else if rects.get(1).is_some_and(inside) {
+                    hit = Some(Hit::PathAuto(i));
+                }
+            }
+            Control::Slider { .. } => {
+                let mut t = rects[0];
+                t.top -= px(8.0);
+                t.bottom += px(8.0);
+                if inside(&t) {
+                    hit = Some(Hit::Control(i));
+                }
+            }
+            _ => {
+                if rects.iter().any(inside) {
+                    hit = Some(Hit::Control(i));
+                }
+            }
+        }
+        if hit.is_some() {
+            break;
+        }
+    }
+    unsafe {
+        ReleaseDC(Some(hwnd), dc);
+    }
+    hit
+}
+
+// --- Acting on clicks ----------------------------------------------------
+
+fn save(key: &str, value: &str) {
+    crate::save_setting(key, value);
+}
+
+fn do_action(a: Action) {
+    match a {
+        Action::DefaultBrowser => {
+            util::shell_open("ms-settings:defaultapps");
+        }
+        Action::OpenPane => crate::run(Act::OpenPane),
+        Action::Arrange => crate::run(Act::Arrange),
+        Action::ResetDock => save("pinned", "dungaw | pane"),
+        Action::WhatsNew => open(Mode::WhatsNew),
+        Action::Tour => open(Mode::Welcome),
+        Action::SettingsFile => {
+            util::shell_open(&config::path().to_string_lossy());
+        }
+        Action::Log => {
+            util::shell_open(&util::log_path().to_string_lossy());
+        }
+        Action::GitHub => {
+            util::shell_open(REPO_URL);
+        }
+        Action::ResetWidgets => {
+            for name in ["clock", "weather", "system", "media"] {
+                crate::write_setting(&format!("widget_pos_{name}"), "auto");
+            }
+            save("widgets", if crate::cfg().widgets { "true" } else { "false" });
+        }
+    }
+}
+
+fn slider_value(l: &Layout, track: RECT, x: i32, min: i32, max: i32) -> i32 {
+    let _ = l;
+    let t = ((x - track.left) as f32 / (track.right - track.left).max(1) as f32).clamp(0.0, 1.0);
+    min + ((max - min) as f32 * t).round() as i32
+}
+
+fn click(hwnd: HWND, hit: Hit, x: i32) {
+    let c = crate::cfg();
+    let Some((mode, rows)) = with(|p| (p.mode, current_rows(p, &c))) else { return };
+    match hit {
+        Hit::Section(i) => {
+            end_edit(hwnd, true);
+            with(|p| {
+                p.section = i;
+                p.capture = None;
+            });
+        }
+        Hit::Next => {
+            let done = with(|p| {
+                if p.mode == Mode::Welcome && p.page + 1 < PAGES {
+                    p.page += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .unwrap_or(true);
+            if done {
+                finish(hwnd, mode);
+                return;
+            }
+        }
+        Hit::Back => {
+            with(|p| p.page = p.page.saturating_sub(1));
+        }
+        Hit::Skip => {
+            if mode == Mode::WhatsNew {
+                // "Open settings" on What's new.
+                with(|p| {
+                    p.mode = Mode::Settings;
+                    p.section = 0;
+                });
+                unsafe {
+                    let _ = SetWindowTextW(hwnd, &HSTRING::from(title(Mode::Settings)));
+                }
+            } else {
+                finish(hwnd, mode);
+                return;
+            }
+        }
+        Hit::Option(i, o) => {
+            if let Some(Control::Choice(options, _)) = rows.get(i).map(|r| &r.control) {
+                if let Some((_, value)) = options.get(o) {
+                    save(rows[i].key, value);
+                }
+            }
+        }
+        Hit::PathChange(i) => {
+            if let Some(path) = pick_exe(hwnd) {
+                save(rows[i].key, &path);
+            }
+        }
+        Hit::PathAuto(i) => save(rows[i].key, "auto"),
+        Hit::Control(i) => {
+            let Some(r) = rows.get(i) else { return };
+            match &r.control {
+                Control::Toggle(v) => save(r.key, if *v { "false" } else { "true" }),
+                Control::Button(_) => {
+                    if let Some(a) = r.action {
+                        do_action(a);
+                    }
+                }
+                Control::Text(value, _) => start_edit(hwnd, i, value),
+                Control::Hotkey(_) => {
+                    // Record the next key combination pressed.
+                    crate::suspend_hotkeys();
+                    with(|p| {
+                        p.capture = Some(i);
+                        p.capture_hint = None;
+                    });
+                }
+                Control::Slider { min, max, .. } => {
+                    let l = layout(hwnd, mode);
+                    let rr = row_rect(&l, i);
+                    let track = control_rects(&l, rr, &r.control, None)[0];
+                    let v = slider_value(&l, track, x, *min, *max);
+                    with(|p| p.slider = Some((i, v)));
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Opens a text box over a Text row's field.
+fn start_edit(hwnd: HWND, i: usize, value: &str) {
+    end_edit(hwnd, true);
+    let mode = with(|p| p.mode).unwrap_or(Mode::Settings);
+    let l = layout(hwnd, mode);
+    let rr = row_rect(&l, i);
+    let c = crate::cfg();
+    let Some(Some(control)) = with(|p| current_rows(p, &c).get(i).map(|r| r.control.clone())) else { return };
+    let field = control_rects(&l, rr, &control, None)[0];
+    let px = |v: f32| (v * l.scale).round() as i32;
+    let font = with(|p| p.fonts.as_ref().map(|f| f.1.body)).flatten();
+    unsafe {
+        let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok().map(Into::into);
+        let line_h = px(20.0);
+        let Ok(edit) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            &HSTRING::from(value),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            field.left + px(12.0),
+            (field.top + field.bottom) / 2 - line_h / 2,
+            field.right - field.left - px(24.0),
+            line_h,
+            Some(hwnd),
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+        if let Some(f) = font {
+            SendMessageW(edit, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
+        }
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+        let len = value.encode_utf16().count();
+        SendMessageW(edit, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(len as isize)));
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
+        with(|p| p.editing = Some((i, edit)));
+    }
+}
+
+/// Closes the text box, saving what was typed unless cancelled.
+fn end_edit(hwnd: HWND, save_it: bool) {
+    let Some(Some((i, edit))) = with(|p| p.editing.take()) else { return };
+    let typed = unsafe {
+        let mut buf = vec![0u16; 512];
+        let n = GetWindowTextW(edit, &mut buf) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    };
+    unsafe {
+        let _ = DestroyWindow(edit);
+    }
+    if save_it {
+        let c = crate::cfg();
+        if let Some(Some(key)) = with(|p| current_rows(p, &c).get(i).map(|r| r.key)) {
+            save(key, typed.trim());
+        }
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    match msg {
+        WM_KEYDOWN if wp.0 == 0x0D || wp.0 == 0x1B => {
+            let parent = GetParent(hwnd).unwrap_or_default();
+            let _ = PostMessageW(Some(parent), WM_EDIT_DONE, WPARAM((wp.0 == 0x0D) as usize), LPARAM(0));
+            LRESULT(0)
+        }
+        // No beep for Enter and Esc.
+        WM_CHAR if wp.0 == 0x0D || wp.0 == 0x1B => LRESULT(0),
+        _ => windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wp, lp),
+    }
+}
+
+fn finish(hwnd: HWND, mode: Mode) {
+    if mode == Mode::Welcome {
+        util::reg_set_dword(GLINT_KEY, "WelcomeDone", 1);
+    }
+    util::reg_set_string(GLINT_KEY, "SeenVersion", &util::version());
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+fn pick_exe(owner: HWND) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0\0".encode_utf16().collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe { GetOpenFileNameW(&mut ofn).as_bool().then(|| util::from_wide(&buf)) }
+}
+
+/// The name a key is written with in settings, if it can be a shortcut key.
+fn key_name(vk: u32) -> Option<String> {
+    Some(match vk {
+        0x41..=0x5A | 0x30..=0x39 => char::from_u32(vk)?.to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x20 => "Space".into(),
+        0x0D => "Enter".into(),
+        0x09 => "Tab".into(),
+        0xC0 => "`".into(),
+        _ => return None,
+    })
+}
+
+fn held_modifiers() -> String {
+    let down = |vk: i32| unsafe { GetKeyState(vk) } < 0;
+    let mut parts = Vec::new();
+    if down(VK_CONTROL.0 as i32) {
+        parts.push("Ctrl");
+    }
+    if down(VK_MENU.0 as i32) {
+        parts.push("Alt");
+    }
+    if down(VK_SHIFT.0 as i32) {
+        parts.push("Shift");
+    }
+    if down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32) {
+        parts.push("Win");
+    }
+    parts.join("+")
+}
+
+/// A key pressed while recording a shortcut. Returns true if handled.
+fn capture_key(hwnd: HWND, vk: u32) -> bool {
+    let Some(i) = with(|p| p.capture).flatten() else { return false };
+    let c = crate::cfg();
+    let Some(key) = with(|p| current_rows(p, &c).get(i).map(|r| r.key)).flatten() else { return false };
+    let modifier = matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
+    let mut done = false;
+    if vk == VK_ESCAPE.0 as u32 {
+        done = true;
+        crate::resume_hotkeys();
+    } else if vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32 {
+        save(key, "none");
+        done = true;
+    } else if !modifier {
+        let mods = held_modifiers();
+        match key_name(vk) {
+            Some(name) => {
+                let text = if mods.is_empty() { name } else { format!("{mods}+{name}") };
+                if config::parse_hotkey(&text).is_some() {
+                    save(key, &text);
+                    done = true;
+                } else {
+                    with(|p| p.capture_hint = Some("Add Ctrl, Alt, Shift or Win"));
+                }
+            }
+            None => {
+                with(|p| p.capture_hint = Some("Use a letter, digit, F-key, Space, Enter, Tab or `"));
+            }
+        }
+    }
+    if done {
+        with(|p| {
+            p.capture = None;
+            p.capture_hint = None;
+        });
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+    true
+}
+
+// --- Window procedure ----------------------------------------------------
+
+fn mouse(lp: LPARAM) -> (i32, i32) {
+    ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
+}
+
+unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse(lp);
+            // Dragging a slider.
+            if let Some((i, _)) = with(|p| p.slider).flatten() {
+                let c = crate::cfg();
+                let mode = with(|p| p.mode).unwrap_or(Mode::Settings);
+                let rows = with(|p| current_rows(p, &c)).unwrap_or_default();
+                if let Some(Control::Slider { min, max, .. }) = rows.get(i).map(|r| r.control.clone()) {
+                    let l = layout(hwnd, mode);
+                    let track = control_rects(&l, row_rect(&l, i), &rows[i].control, None)[0];
+                    let v = slider_value(&l, track, x, min, max);
+                    with(|p| p.slider = Some((i, v)));
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            let hit = hit_test(hwnd, x, y);
+            let changed = with(|p| {
+                if !p.tracking {
+                    let mut t = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut t);
+                    p.tracking = true;
+                }
+                let changed = p.hover != hit;
+                p.hover = hit;
+                changed
+            })
+            .unwrap_or(false);
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with(|p| {
+                p.tracking = false;
+                p.hover = None;
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_EDIT_DONE => {
+            end_edit(hwnd, wp.0 == 1);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            // The text box lost focus: keep what was typed.
+            if (wp.0 >> 16) as u32 == EN_KILLFOCUS {
+                end_edit(hwnd, true);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = HDC(wp.0 as *mut _);
+            SetTextColor(dc, TEXT);
+            SetBkColor(dc, ROW_SEL);
+            LRESULT(with(|p| p.edit_brush).unwrap_or_default().0 as isize)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse(lp);
+            end_edit(hwnd, true);
+            // Clicking elsewhere stops recording a shortcut.
+            if with(|p| p.capture.take().is_some()).unwrap_or(false) {
+                crate::resume_hotkeys();
+            }
+            if let Some(hit) = hit_test(hwnd, x, y) {
+                click(hwnd, hit, x);
+            } else {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some((i, v)) = with(|p| p.slider.take()).flatten() {
+                let _ = ReleaseCapture();
+                let c = crate::cfg();
+                if let Some(key) = with(|p| current_rows(p, &c).get(i).map(|r| r.key)).flatten() {
+                    save(key, &v.to_string());
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if capture_key(hwnd, wp.0 as u32) {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_SYSCHAR | WM_CHAR if with(|p| p.capture.is_some()).unwrap_or(false) => LRESULT(0),
+        WM_KILLFOCUS => {
+            if with(|p| p.capture.take().is_some()).unwrap_or(false) {
+                crate::resume_hotkeys();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let r = &*(lp.0 as *const RECT);
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let mode = with(|p| p.mode).unwrap_or(Mode::Settings);
+            if mode == Mode::Welcome {
+                util::reg_set_dword(GLINT_KEY, "WelcomeDone", 1);
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if with(|p| p.capture.is_some()).unwrap_or(false) {
+                crate::resume_hotkeys();
+            }
+            if let Some(b) = with(|p| p.edit_brush) {
+                let _ = DeleteObject(b.into());
+            }
+            if let Some(Some((_, f))) = with(|p| p.fonts.take()) {
+                for h in [f.title, f.head, f.body, f.small] {
+                    let _ = DeleteObject(h.into());
+                }
+            }
+            PANEL.with(|p| *p.borrow_mut() = None);
+            util::trim_memory();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// --- Painting --------------------------------------------------------------
+
+fn make_fonts(scale: f32) -> Fonts {
+    let font = |px: f32, weight: i32| unsafe {
+        CreateFontW(
+            -((px * scale).round() as i32),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            crate::gfx::pick_face(w!("Segoe UI"), -((px * scale).round() as i32)))
+    };
+    Fonts { title: font(24.0, 600), head: font(14.5, 600), body: font(13.5, 400), small: font(12.0, 400) }
+}
+
+unsafe fn fill(dc: HDC, r: RECT, color: COLORREF) {
+    let b = CreateSolidBrush(color);
+    FillRect(dc, &r, b);
+    let _ = DeleteObject(b.into());
+}
+
+unsafe fn round_fill(dc: HDC, r: RECT, radius: i32, color: COLORREF) {
+    crate::gfx::round_rect(dc, r, radius, color);
+}
+
+unsafe fn round_outline(dc: HDC, r: RECT, radius: i32, color: COLORREF) {
+    crate::gfx::round_outline(dc, r, radius, color, 1.5);
+}
+
+unsafe fn text(dc: HDC, s: &str, mut r: RECT, font: HFONT, color: COLORREF, flags: DRAW_TEXT_FORMAT) {
+    SelectObject(dc, font.into());
+    SetTextColor(dc, color);
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    DrawTextW(dc, &mut w, &mut r, flags | DT_NOPREFIX);
+}
+
+/// Wrapped text; returns the height it took.
+unsafe fn paragraph(dc: HDC, s: &str, r: RECT, font: HFONT, color: COLORREF) -> i32 {
+    SelectObject(dc, font.into());
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let mut m = r;
+    DrawTextW(dc, &mut w, &mut m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    text(dc, s, r, font, color, DT_WORDBREAK | DT_LEFT);
+    m.bottom - m.top
+}
+
+unsafe fn pill_button(dc: HDC, r: RECT, label: &str, font: HFONT, primary: bool, hot: bool, scale: f32) {
+    let radius = (r.bottom - r.top).min((10.0 * scale) as i32 * 2);
+    let bg = match (primary, hot) {
+        (true, false) => ACCENT,
+        (true, true) => COLORREF(255 | (190 << 8) | (90 << 16)),
+        (false, true) => COLORREF(56 | (52 << 8) | (46 << 16)),
+        (false, false) => ROW_SEL,
+    };
+    round_fill(dc, r, radius, bg);
+    text(dc, label, r, font, if primary { BG } else { TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let Some(mode) = with(|p| p.mode) else {
+        let _ = EndPaint(hwnd, &ps);
+        return;
+    };
+    let l = layout(hwnd, mode);
+    let px = |v: f32| (v * l.scale).round() as i32;
+    let mem = CreateCompatibleDC(Some(hdc));
+    let bmp = CreateCompatibleBitmap(hdc, l.w.max(1), l.h.max(1));
+    let old = SelectObject(mem, bmp.into());
+    SetBkMode(mem, TRANSPARENT);
+    fill(mem, RECT { left: 0, top: 0, right: l.w, bottom: l.h }, BG);
+
+    // Fonts for this scale.
+    let need = with(|p| p.fonts.as_ref().is_none_or(|(s, _)| *s != l.scale)).unwrap_or(false);
+    if need {
+        let f = make_fonts(l.scale);
+        if let Some(Some((_, old))) = with(|p| p.fonts.replace((l.scale, f))) {
+            for h in [old.title, old.head, old.body, old.small] {
+                let _ = DeleteObject(h.into());
+            }
+        }
+    }
+    let Some(Some((title_f, head_f, body_f, small_f))) =
+        with(|p| p.fonts.as_ref().map(|(_, f)| (f.title, f.head, f.body, f.small)))
+    else {
+        let _ = EndPaint(hwnd, &ps);
+        return;
+    };
+    let c = crate::cfg();
+    let (section, page, hover, slider, capture, hint) =
+        with(|p| (p.section, p.page, p.hover, p.slider, p.capture, p.capture_hint)).unwrap_or((0, 0, None, None, None, None));
+
+    let content = RECT { left: l.content_left, top: px(28.0), right: l.content_right, bottom: l.h };
+    match mode {
+        Mode::Settings => {
+            fill(mem, RECT { left: 0, top: 0, right: px(190.0), bottom: l.h }, SIDEBAR_BG);
+            fill(mem, RECT { left: px(190.0), top: 0, right: px(190.0) + 1, bottom: l.h }, LINE);
+            text(mem, "Glint", RECT { left: px(24.0), top: px(22.0), right: px(180.0), bottom: px(56.0) }, head_f, ACCENT, DT_SINGLELINE | DT_VCENTER);
+            for (i, name) in SECTIONS.iter().enumerate() {
+                let top = px(72.0) + i as i32 * px(40.0);
+                let r = RECT { left: px(12.0), top, right: px(178.0), bottom: top + px(34.0) };
+                let selected = i == section;
+                if selected || hover == Some(Hit::Section(i)) {
+                    round_fill(mem, r, px(16.0), ROW_SEL);
+                }
+                if selected {
+                    fill(mem, RECT { left: r.left, top: r.top + px(9.0), right: r.left + px(3.0), bottom: r.bottom - px(9.0) }, ACCENT);
+                }
+                let tr = RECT { left: r.left + px(16.0), ..r };
+                text(mem, name, tr, body_f, if selected { TEXT } else { DIM }, DT_SINGLELINE | DT_VCENTER);
+            }
+            text(mem, SECTIONS[section], RECT { bottom: content.top + px(40.0), ..content }, title_f, TEXT, DT_SINGLELINE | DT_VCENTER);
+        }
+        Mode::Welcome => {
+            let (title_s, paras, _) = welcome_page(page, &c);
+            // A little glint, then the page.
+            draw_glint(mem, l.content_left + px(14.0), px(58.0), l.scale);
+            text(mem, title_s, RECT { left: l.content_left, top: px(88.0), right: l.content_right, bottom: px(124.0) }, title_f, TEXT, DT_SINGLELINE | DT_VCENTER);
+            let mut y = px(136.0);
+            for p in paras {
+                let h = paragraph(mem, p, RECT { left: l.content_left, top: y, right: l.content_right, bottom: l.h }, body_f, DIM);
+                y += h + px(10.0);
+            }
+            // Page dots.
+            let dots_y = l.h - px(48.0);
+            for i in 0..PAGES {
+                let cx = l.w / 2 - px(40.0) + i as i32 * px(20.0);
+                let (wd, color) = if i == page { (px(14.0), ACCENT) } else { (px(6.0), LINE) };
+                round_fill(mem, RECT { left: cx - wd / 2, top: dots_y - px(3.0), right: cx + wd / 2, bottom: dots_y + px(3.0) }, px(6.0), color);
+            }
+        }
+        Mode::WhatsNew => {
+            draw_glint(mem, l.content_left + px(14.0), px(58.0), l.scale);
+            text(
+                mem,
+                &format!("What's new in Glint {}", util::version()),
+                RECT { left: l.content_left, top: px(88.0), right: l.content_right, bottom: px(124.0) },
+                title_f,
+                TEXT,
+                DT_SINGLELINE | DT_VCENTER,
+            );
+            let mut y = px(140.0);
+            for item in WHATS_NEW {
+                round_fill(mem, RECT { left: l.content_left, top: y + px(8.0), right: l.content_left + px(6.0), bottom: y + px(14.0) }, px(6.0), ACCENT);
+                let h = paragraph(mem, item, RECT { left: l.content_left + px(18.0), top: y, right: l.content_right, bottom: l.h }, body_f, TEXT);
+                y += h + px(12.0);
+            }
+        }
+    }
+
+    // Rows (settings, or the tour's setup page).
+    let rows = with(|p| current_rows(p, &c)).unwrap_or_default();
+    let l2 = Layout { ..l };
+    for (i, r) in rows.iter().enumerate() {
+        let rr = row_rect(&l2, i);
+        round_fill(mem, rr, px(12.0), SIDEBAR_BG);
+        let rects = control_rects(&l2, rr, &r.control, Some((mem, body_f)));
+        let ctrl_left = rects.first().map(|r| r.left).unwrap_or(rr.right) - px(16.0);
+        let text_r = RECT { left: rr.left + px(18.0), top: rr.top, right: ctrl_left, bottom: rr.bottom };
+        let mid = (rr.top + rr.bottom) / 2;
+        if r.desc.is_empty() {
+            text(mem, &r.label, text_r, head_f, TEXT, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        } else {
+            text(mem, &r.label, RECT { bottom: mid + px(1.0), top: mid - px(20.0), ..text_r }, head_f, TEXT, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            text(mem, &r.desc, RECT { top: mid + px(2.0), bottom: mid + px(20.0), ..text_r }, small_f, DIM, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        let hot = |h: Hit| hover == Some(h);
+        match &r.control {
+            Control::Toggle(on) => {
+                let t = rects[0];
+                round_fill(mem, t, t.bottom - t.top, if *on { ACCENT } else { LINE });
+                let k = (t.bottom - t.top) - px(6.0);
+                let kx = if *on { t.right - px(3.0) - k } else { t.left + px(3.0) };
+                round_fill(mem, RECT { left: kx, top: t.top + px(3.0), right: kx + k, bottom: t.top + px(3.0) + k }, k, if *on { BG } else { TEXT });
+            }
+            Control::Choice(options, current) => {
+                for (o, ((label, value), rect)) in options.iter().zip(&rects).enumerate() {
+                    let selected = value == current;
+                    let bg = if selected { ACCENT } else if hot(Hit::Option(i, o)) { COLORREF(56 | (52 << 8) | (46 << 16)) } else { ROW_SEL };
+                    round_fill(mem, *rect, rect.bottom - rect.top, bg);
+                    text(mem, label, *rect, body_f, if selected { BG } else { TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+            Control::Slider { min, max, value, unit } => {
+                let t = rects[0];
+                let v = slider.filter(|(si, _)| *si == i).map(|(_, v)| v).unwrap_or(*value);
+                let frac = (v - min) as f32 / (max - min).max(1) as f32;
+                let ty = (t.top + t.bottom) / 2;
+                round_fill(mem, RECT { left: t.left, top: ty - px(2.0), right: t.right, bottom: ty + px(2.0) }, px(4.0), LINE);
+                let kx = t.left + ((t.right - t.left) as f32 * frac) as i32;
+                round_fill(mem, RECT { left: t.left, top: ty - px(2.0), right: kx, bottom: ty + px(2.0) }, px(4.0), ACCENT);
+                let k = px(16.0);
+                round_fill(mem, RECT { left: kx - k / 2, top: ty - k / 2, right: kx + k / 2, bottom: ty + k / 2 }, k, TEXT);
+                text(mem, &format!("{v}{unit}"), RECT { left: t.right + px(10.0), top: t.top, right: rr.right - px(12.0), bottom: t.bottom }, body_f, TEXT, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+            }
+            Control::Path => {
+                pill_button(mem, rects[0], "Change…", body_f, false, hot(Hit::PathChange(i)), l.scale);
+                pill_button(mem, rects[1], "Auto", body_f, false, hot(Hit::PathAuto(i)), l.scale);
+            }
+            Control::Hotkey(current) => {
+                let t = rects[0];
+                let recording = capture == Some(i);
+                let label = if recording {
+                    let held = held_modifiers();
+                    if held.is_empty() { "Press keys…".to_string() } else { format!("{held}+…") }
+                } else {
+                    current.clone()
+                };
+                round_fill(mem, t, px(10.0), if recording || hot(Hit::Control(i)) { COLORREF(56 | (52 << 8) | (46 << 16)) } else { ROW_SEL });
+                if recording {
+                    round_outline(mem, t, px(10.0), ACCENT);
+                }
+                text(mem, &label, t, body_f, if recording { ACCENT } else { TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            Control::Button(label) => pill_button(mem, rects[0], label, body_f, false, hot(Hit::Control(i)), l.scale),
+            Control::Info => {}
+            Control::Text(value, placeholder) => {
+                let t = rects[0];
+                let editing = with(|p| p.editing.map(|e| e.0)).flatten() == Some(i);
+                round_fill(mem, t, px(10.0), if hot(Hit::Control(i)) && !editing { COLORREF(56 | (52 << 8) | (46 << 16)) } else { ROW_SEL });
+                if editing {
+                    round_outline(mem, t, px(10.0), ACCENT);
+                } else {
+                    let (shown, color) = if value.is_empty() { (*placeholder, DIM) } else { (value.as_str(), TEXT) };
+                    let tr = RECT { left: t.left + px(12.0), right: t.right - px(12.0), ..t };
+                    text(mem, shown, tr, body_f, color, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+            }
+        }
+    }
+    // Shortcut recording help under the rows.
+    if capture.is_some() {
+        let y = l2.rows_top + rows.len() as i32 * px(ROW_H + 6.0) + px(6.0);
+        let msg = hint.unwrap_or("Press the new shortcut. Esc cancels, Backspace turns it off.");
+        text(mem, msg, RECT { left: l.content_left + px(4.0), top: y, right: l.content_right, bottom: y + px(24.0) }, small_f, if hint.is_some() { ACCENT } else { DIM }, DT_SINGLELINE | DT_VCENTER);
+    }
+
+    // Tour / What's new buttons.
+    if mode != Mode::Settings {
+        let (back, next, skip) = nav_rects(&l);
+        let next_label = match mode {
+            Mode::WhatsNew => "Got it",
+            _ if page + 1 == PAGES => "Get started",
+            _ => "Next",
+        };
+        pill_button(mem, next, next_label, head_f, true, hover == Some(Hit::Next), l.scale);
+        if mode == Mode::Welcome && page > 0 {
+            pill_button(mem, back, "Back", body_f, false, hover == Some(Hit::Back), l.scale);
+        }
+        let skip_label = match mode {
+            Mode::WhatsNew => Some("Open settings"),
+            _ if page + 1 < PAGES => Some("Skip tour"),
+            _ => None,
+        };
+        if let Some(s) = skip_label {
+            text(mem, s, skip, body_f, if hover == Some(Hit::Skip) { TEXT } else { DIM }, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        }
+    }
+
+    let _ = BitBlt(hdc, 0, 0, l.w, l.h, Some(mem), 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    let _ = DeleteObject(bmp.into());
+    let _ = DeleteDC(mem);
+    let _ = EndPaint(hwnd, &ps);
+}
+
+/// Glint's four-point star, drawn.
+unsafe fn draw_glint(dc: HDC, cx: i32, cy: i32, scale: f32) {
+    let star = |long: f32, short: f32, color: COLORREF| {
+        let pts: Vec<(f32, f32)> = (0..8)
+            .map(|i| {
+                let a = std::f32::consts::FRAC_PI_4 * i as f32 - std::f32::consts::FRAC_PI_2;
+                let r = if i % 2 == 0 { long } else { short } * scale;
+                (cx as f32 + r * a.cos(), cy as f32 + r * a.sin())
+            })
+            .collect();
+        crate::gfx::polygon(dc, &pts, color);
+    };
+    star(18.0, 4.0, ACCENT);
+    star(7.0, 2.0, COLORREF(255 | (226 << 8) | (170 << 16)));
+}

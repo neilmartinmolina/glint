@@ -1,0 +1,48 @@
+# Changelog
+
+## 0.5.3
+- Ownership and licensing: MIT LICENSE, author and repository in Cargo.toml, copyright headers in
+  every source file, name/version/copyright in Glint.exe's Windows file details, and a GitHub
+  link in Settings › About.
+
+## 0.5.2
+- Smooth (anti-aliased) drawing everywhere: corners, pills, toggles, circles, the Wi-Fi icon,
+  weather pictures and album covers.
+- Windows 11 fonts: Segoe UI Variable for text, Segoe Fluent Icons for symbols.
+
+## 0.5.1
+- Closes Windows Widgets and Rainmeter when Glint starts (it has its own widgets).
+- Minimizes all windows on every start, after updates too.
+- No longer opens Dungaw and Pane by itself; Arrange (Ctrl+Alt+A) still does.
+
+## 0.5
+- Desktop widgets: clock & calendar, weather (Open-Meteo), system stats, now playing. Draggable;
+  positions remembered.
+- Other windows minimize when Glint starts.
+- Icons in search results.
+
+## 0.4.5.6
+- Ctrl+Space is caught ahead of other apps.
+- More padding inside the dock.
+- Live Wi-Fi signal icon; refresh in the Wi-Fi panel; back buttons on the system panels.
+- Scroll on the sound tile to change the volume.
+
+## 0.4.5
+- Wi-Fi, sound and battery moved into the ^ popup.
+- Glint's own Wi-Fi, sound, battery and calendar panels above the dock.
+
+## 0.4
+- Settings window, welcome tour, What's new after updates.
+- Drag to rearrange dock icons.
+- Windows key no longer lags over maximized apps.
+
+## 0.3
+- Tray icons and status (Wi-Fi, volume, battery, clock) in the dock.
+- The dock slides away for maximized apps.
+
+## 0.2
+- The dock: start button, pinned and open apps, now playing. Takeover of the Windows taskbar.
+- Windows key opens Glint's start menu. Self-updating builds.
+
+## 0.1
+- Tray app with search (apps, folders, web), Dungaw + Pane layout, start at sign-in.

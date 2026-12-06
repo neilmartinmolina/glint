@@ -1,0 +1,3 @@
+/target
+# Builds go in GitHub Releases, not the repo.
+*.exe
