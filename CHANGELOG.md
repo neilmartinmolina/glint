@@ -2,6 +2,10 @@
 
 ## 0.5.9
 
+- Updates download by themselves: when the morning or evening check finds a new version, Glint
+  fetches and verifies it in the background, then asks in a card above the dock: Restart now, or
+  Next launch (it installs the next time Glint starts, before anything shows). It doesn't ask
+  over a game or full-screen video. The tray menu and Settings › Updates offer the restart too.
 - Task Manager lists Glint under Apps (with its name and icon), not Background processes:
   Glint now has a regular, invisible app window. Ending it there quits Glint properly.
 

@@ -32,6 +32,7 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
+    "Updates download by themselves now. When one is ready, Glint asks: restart now, or install it the next time Glint starts.",
     "Task Manager now lists Glint under Apps, with its name and icon. Ending it there quits Glint cleanly.",
     "Only one Glint runs at a time, the newest wins, and a crashing new version falls back to the one before.",
 ];
@@ -243,7 +244,8 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             let (label, desc, button, action) = match crate::updater::state() {
                 State::Available(r) => (format!("Glint {} is available", r.version), format!("You have {}", util::version()), "Update now", Action::InstallUpdate),
                 State::Checking => ("Checking\u{2026}".to_string(), "Looking at Glint's releases on GitHub".to_string(), "Check now", Action::CheckUpdates),
-                State::Downloading(v) => (format!("Downloading Glint {v}\u{2026}"), "Glint restarts with it when it's ready".to_string(), "Check now", Action::CheckUpdates),
+                State::Downloading(v) => (format!("Downloading Glint {v}\u{2026}"), "You'll be asked when to install it".to_string(), "Check now", Action::CheckUpdates),
+                State::Ready(v) => (format!("Glint {v} is ready"), "Downloaded and checked; it installs the next time Glint starts".to_string(), "Restart now", Action::InstallUpdate),
                 State::Failed(e) => ("Couldn't update".to_string(), format!("{e}{last}"), "Check now", Action::CheckUpdates),
                 State::UpToDate | State::Idle => (format!("Glint {}", util::version()), format!("Up to date{last}"), "Check now", Action::CheckUpdates),
             };
@@ -251,7 +253,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 row(
                     "check_updates",
                     "Check for updates",
-                    "Every morning and evening, from Glint's releases on GitHub",
+                    "Every morning and evening; new versions download by themselves, then Glint asks when to install",
                     Control::Toggle(c.check_updates),
                 ),
                 Row { key: "", label, desc, control: Control::Button(button), action: Some(action) },

@@ -36,7 +36,73 @@ pub enum State {
     UpToDate,
     Available(Release),
     Downloading(String),
+    /// Downloaded and checked, waiting: restart now, or at next launch.
+    Ready(String),
     Failed(String),
+}
+
+/// A downloaded update waiting for the next launch (or "Restart now").
+pub const STAGED: &str = "Glint.update.exe";
+
+fn exe_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
+/// Downloads the available update in the background and keeps it ready
+/// (it doesn't install). `msg` goes to `hwnd` with WPARAM 1 when it's ready.
+pub fn download(hwnd: HWND, msg: u32) {
+    let State::Available(release) = state() else { return };
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    set(State::Downloading(release.version.clone()));
+    let target = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let outcome = stage(&release, STAGED);
+        match &outcome {
+            Ok(()) => {
+                util::log(&format!("update: {} downloaded and checked; waiting for the go-ahead", release.version));
+                set(State::Ready(release.version.clone()));
+            }
+            Err(e) => {
+                util::log(&format!("update: {e}"));
+                // Still available: the tray and Settings can try again.
+                set(State::Available(release.clone()));
+            }
+        }
+        BUSY.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(outcome.is_ok() as usize), LPARAM(0));
+        }
+    });
+}
+
+/// "Restart now": the waiting update goes in (Glint swaps itself within a
+/// couple of seconds).
+pub fn apply_now() -> bool {
+    let Some(dir) = exe_dir() else { return false };
+    let ok = std::fs::rename(dir.join(STAGED), dir.join("Glint.new.exe")).is_ok();
+    util::log(if ok { "update: restarting into the new version" } else { "update: the downloaded update is gone" });
+    ok
+}
+
+/// At launch: a waiting update for a newer version goes in place now
+/// (returns true: Glint should swap itself before showing anything).
+/// Anything else waiting there is old and goes.
+pub fn take_staged() -> bool {
+    let Some(dir) = exe_dir() else { return false };
+    let staged = dir.join(STAGED);
+    if !staged.is_file() {
+        return false;
+    }
+    let v = crate::versions::file_version(&staged).unwrap_or_default();
+    let wanted = newer(&v, &util::version()) && crate::versions::bad().as_deref() != Some(v.as_str());
+    if wanted && std::fs::rename(&staged, dir.join("Glint.new.exe")).is_ok() {
+        util::log(&format!("update: installing Glint {v} at launch"));
+        return true;
+    }
+    let _ = std::fs::remove_file(&staged);
+    false
 }
 
 static STATE: Mutex<State> = Mutex::new(State::Idle);
@@ -78,6 +144,11 @@ pub fn check(hwnd: HWND, msg: u32) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
+    // A version already downloaded and waiting stays waiting.
+    let waiting = match state() {
+        State::Ready(v) => Some(v),
+        _ => None,
+    };
     set(State::Checking);
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
@@ -90,6 +161,7 @@ pub fn check(hwnd: HWND, msg: u32) {
                 util::log(&format!("update: {} is the version that crashed here; staying on {}", r.version, util::version()));
                 set(State::UpToDate);
             }
+            Some(r) if waiting.as_deref() == Some(r.version.as_str()) => set(State::Ready(r.version)),
             Some(r) if newer(&r.version, &util::version()) => {
                 util::log(&format!("update: {} is available", r.version));
                 set(State::Available(r));
@@ -154,9 +226,17 @@ pub fn newer(a: &str, b: &str) -> bool {
     false
 }
 
-/// Downloads and stages the available update. Glint restarts into it a few
-/// seconds later; `msg` goes to `hwnd` if it fails.
+/// Updates now (the tray, Settings, a notification): a waiting update goes
+/// straight in; otherwise it downloads and goes in. Glint restarts a few
+/// seconds later; `msg` goes to `hwnd` (WPARAM 1 on success).
 pub fn install(hwnd: HWND, msg: u32) {
+    if let State::Ready(_) = state() {
+        let ok = apply_now();
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), msg, WPARAM(ok as usize), LPARAM(0));
+        }
+        return;
+    }
     let State::Available(release) = state() else { return };
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
@@ -164,7 +244,7 @@ pub fn install(hwnd: HWND, msg: u32) {
     set(State::Downloading(release.version.clone()));
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let outcome = stage(&release);
+        let outcome = stage(&release, "Glint.new.exe");
         if let Err(e) = &outcome {
             util::log(&format!("update: {e}"));
             set(State::Failed(e.clone()));
@@ -176,7 +256,7 @@ pub fn install(hwnd: HWND, msg: u32) {
     });
 }
 
-fn stage(r: &Release) -> Result<(), String> {
+fn stage(r: &Release, name: &str) -> Result<(), String> {
     let exe = net::get(&r.exe_url, 64 << 20).ok_or("Couldn't download the update")?;
     if exe.len() < 100_000 || &exe[..2] != b"MZ" {
         return Err("The download wasn't a program".into());
@@ -197,11 +277,11 @@ fn stage(r: &Release) -> Result<(), String> {
         }
     }
     let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).ok_or("No folder")?;
-    let part = dir.join("Glint.new.exe.part");
+    let part = dir.join(format!("{name}.part"));
     std::fs::write(&part, &exe).map_err(|e| format!("Couldn't save the update: {e}"))?;
     // The self-update waits until the file is a couple of seconds old.
-    std::fs::rename(&part, dir.join("Glint.new.exe")).map_err(|e| format!("Couldn't save the update: {e}"))?;
-    util::log(&format!("update: {} downloaded, restarting into it", r.version));
+    let _ = std::fs::remove_file(dir.join(name));
+    std::fs::rename(&part, dir.join(name)).map_err(|e| format!("Couldn't save the update: {e}"))?;
     Ok(())
 }
 

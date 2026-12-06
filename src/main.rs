@@ -26,6 +26,7 @@ mod panels;
 mod preview;
 mod presence;
 mod procs;
+mod prompt;
 mod recents;
 mod search;
 mod setup;
@@ -65,6 +66,8 @@ const WM_WIN_TAP: u32 = WM_APP + 3;
 const WM_SEARCH_KEY: u32 = WM_APP + 4;
 const WM_UPDATE_CHECKED: u32 = WM_APP + 5;
 const WM_UPDATE_STAGED: u32 = WM_APP + 6;
+const WM_UPDATE_READY: u32 = WM_APP + 7;
+const WM_UPDATE_ANSWER: u32 = WM_APP + 8;
 /// The tray balloon was clicked.
 const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 
@@ -77,6 +80,7 @@ const TIMER_SECOND_PASS: usize = 11;
 const TIMER_CONFIG: usize = 12;
 const TIMER_UPDATE: usize = 13;
 const TIMER_GREET: usize = 14;
+const TIMER_PROMPT: usize = 15;
 
 pub(crate) const MAIN_CLASS: PCWSTR = w!("GlintMain");
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -155,7 +159,7 @@ fn wait_for_exit(pid: u32) {
 
 /// Swaps in Glint.new.exe if one is there (and fully written). Returns
 /// true when the new Glint is starting and this one should quit.
-fn try_update() -> bool {
+fn try_update(fresh: bool) -> bool {
     let (Some(new), Ok(me)) = (sibling("Glint.new.exe"), std::env::current_exe()) else { return false };
     let Ok(meta) = std::fs::metadata(&new) else { return false };
     let settled = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(2));
@@ -184,7 +188,10 @@ fn try_update() -> bool {
         let _ = std::fs::rename(&old, &me);
         return false;
     }
-    match std::process::Command::new(&me).args(["--after", &std::process::id().to_string()]).spawn() {
+    let pid = std::process::id().to_string();
+    // "Fresh": this is a normal start that installed a waiting update first.
+    let args: &[&str] = if fresh { &["--after", &pid, "--fresh"] } else { &["--after", &pid] };
+    match std::process::Command::new(&me).args(args).spawn() {
         Ok(_) => {
             util::log("update: new build starting");
             true
@@ -196,6 +203,27 @@ fn try_update() -> bool {
             false
         }
     }
+}
+
+/// Shows the "update ready" card (not over a game or full-screen video:
+/// it waits a minute and looks again).
+fn ask_about_update(hwnd: HWND, version: &str) {
+    if prompt::is_visible() {
+        return;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if layout::is_fullscreen(fg) {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_PROMPT, 60_000, None);
+        }
+        return;
+    }
+    prompt::show(
+        hwnd,
+        WM_UPDATE_ANSWER,
+        &format!("Glint {version} is ready"),
+        &format!("It's downloaded and checked. Restart Glint now to switch, or it installs the next time Glint starts. You're on {}.", util::version()),
+    );
 }
 
 /// Tells every app the taskbar was (re)created, so they add their tray
@@ -296,12 +324,16 @@ fn main() {
         setup::run();
         return;
     }
-    let after_update = args.iter().any(|a| a == "--after");
+    let after_update = args.iter().any(|a| a == "--after") && !args.iter().any(|a| a == "--fresh");
     identity::adopt();
     if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) {
         wait_for_exit(pid);
     }
     remove_old_exe();
+    // An update waiting for "next launch": put it in before anything shows.
+    if updater::take_staged() && try_update(true) {
+        return;
+    }
     // This version kept crashing: the one before runs instead.
     if versions::hand_over_if_bad() {
         return;
@@ -782,9 +814,16 @@ fn tray_menu(hwnd: HWND) {
             let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, flags, id as usize, &HSTRING::from(label));
         };
-        if let updater::State::Available(r) = updater::state() {
-            add(CMD_UPDATE, format!("Update to Glint {}", r.version), false);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        match updater::state() {
+            updater::State::Available(r) => {
+                add(CMD_UPDATE, format!("Update to Glint {}", r.version), false);
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+            updater::State::Ready(v) => {
+                add(CMD_UPDATE, format!("Restart to update to Glint {v}"), false);
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+            _ => {}
         }
         add(CMD_SEARCH, format!("Search{}", hk(&c.hotkey_search)), false);
         add(CMD_ARRANGE, format!("Arrange Pane and Dungaw{}", hk(&c.hotkey_arrange)), false);
@@ -918,16 +957,34 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_UPDATE_CHECKED => {
-            if let updater::State::Available(r) = updater::state() {
-                // Say so once per new version.
-                if util::reg_get_string(r"Software\Glint", "UpdateNotified").as_deref() != Some(r.version.as_str()) {
-                    util::reg_set_string(r"Software\Glint", "UpdateNotified", &r.version);
-                    notify(
-                        &format!("Glint {} is available", r.version),
-                        "Click here to update, or use the tray menu or Settings \u{203A} Updates.",
-                        false,
-                    );
+            // A new version: fetch it quietly, then ask when to install it.
+            if let updater::State::Available(_) = updater::state() {
+                updater::download(hwnd, WM_UPDATE_READY);
+            }
+            panels::repaint();
+            LRESULT(0)
+        }
+        WM_UPDATE_READY => {
+            match updater::state() {
+                updater::State::Ready(v) => ask_about_update(hwnd, &v),
+                updater::State::Available(r) => {
+                    // Couldn't download it: say it's there, once.
+                    if util::reg_get_string(r"Software\Glint", "UpdateNotified").as_deref() != Some(r.version.as_str()) {
+                        util::reg_set_string(r"Software\Glint", "UpdateNotified", &r.version);
+                        notify(&format!("Glint {} is available", r.version), "Click here to update, or use the tray menu or Settings \u{203A} Updates.", false);
+                    }
                 }
+                _ => {}
+            }
+            panels::repaint();
+            LRESULT(0)
+        }
+        WM_UPDATE_ANSWER => {
+            if wp.0 == 1 {
+                // Restart now: the swap happens on the next settings tick.
+                updater::apply_now();
+            } else {
+                util::log("update: will install at the next launch");
             }
             panels::repaint();
             LRESULT(0)
@@ -967,6 +1024,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER => {
             match wp.0 {
                 TIMER_WAIT => wait_tick(),
+                TIMER_PROMPT => {
+                    let _ = KillTimer(Some(hwnd), TIMER_PROMPT);
+                    if let updater::State::Ready(v) = updater::state() {
+                        ask_about_update(hwnd, &v);
+                    }
+                }
                 TIMER_GREET => {
                     let _ = KillTimer(Some(hwnd), TIMER_GREET);
                     if !panels::is_open() {
@@ -981,7 +1044,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 TIMER_CONFIG => {
                     guard::beat();
-                    if try_update() {
+                    if try_update(false) {
                         let _ = DestroyWindow(hwnd);
                         return LRESULT(0);
                     }
