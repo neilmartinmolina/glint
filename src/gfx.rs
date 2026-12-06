@@ -134,6 +134,15 @@ pub unsafe fn lines(dc: HDC, pts: &[POINT], width: f32, color: COLORREF) {
     let _ = GdipDeletePen(pen);
 }
 
+/// Like `lines`, with points between pixels (for smooth animation).
+pub unsafe fn lines_f(dc: HDC, pts: &[(f32, f32)], width: f32, color: COLORREF) {
+    let Some(s) = Surface::new(dc) else { return };
+    let p: Vec<PointF> = pts.iter().map(|(x, y)| PointF { X: *x, Y: *y }).collect();
+    let pen = s.pen(color, width);
+    let _ = GdipDrawLines(s.g, pen, p.as_ptr(), p.len() as i32);
+    let _ = GdipDeletePen(pen);
+}
+
 /// An arc of the circle around (cx, cy) with radius `r`; angles in degrees,
 /// clockwise from 3 o'clock.
 pub unsafe fn arc(dc: HDC, cx: f32, cy: f32, r: f32, start: f32, sweep: f32, width: f32, color: COLORREF) {

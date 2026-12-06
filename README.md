@@ -10,14 +10,16 @@ One ~500 KB exe, native Win32 (no web view), a few MB of memory.
 
 ## Install
 
-Download `Glint-<version>-setup.exe` from [Releases](https://github.com/neilmartinmolina/glint/releases)
+Download `Glint-Setup.exe` from [Releases](https://github.com/neilmartinmolina/glint/releases)
 and run it. Setup installs Glint just for you (no admin) into `%LOCALAPPDATA%\Programs\Glint`,
 adds it to the Start menu (and the desktop if you like), starts it at sign-in, and lists it in
 Settings › Apps › Installed apps, where you can uninstall it. Your settings stay in
-`%APPDATA%\Glint`. Prefer no installer? `Glint-<version>-x64.exe` is the same program; run it
+`%APPDATA%\Glint`. Once installed, Glint is a regular Windows app: it has its own name and icon
+in notifications, `glint` works in Win+R, and Installed apps shows the version it updated to.
+Prefer no installer? `Glint-<version>-x64.exe` is the same program; run it
 from any folder.
 
-## What it does (v0.5.6)
+## What it does (v0.5.7)
 
 - **The dock:** a centered bar at the bottom, Mac style:
   - **Windows logo:** Glint's start menu (the search box, opening upward). Right-click for

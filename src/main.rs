@@ -17,12 +17,15 @@ mod flyouts;
 mod gfx;
 mod guard;
 mod icons;
+mod identity;
 mod keys;
 mod layout;
 mod media;
 mod net;
 mod panels;
+mod preview;
 mod procs;
+mod recents;
 mod search;
 mod setup;
 mod status;
@@ -71,6 +74,7 @@ const TIMER_WAIT: usize = 10;
 const TIMER_SECOND_PASS: usize = 11;
 const TIMER_CONFIG: usize = 12;
 const TIMER_UPDATE: usize = 13;
+const TIMER_GREET: usize = 14;
 
 const MAIN_CLASS: PCWSTR = w!("GlintMain");
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -112,7 +116,7 @@ thread_local! {
     static TRAY_ICON: Cell<HICON> = const { Cell::new(HICON(std::ptr::null_mut())) };
 }
 
-fn cfg() -> Config {
+pub(crate) fn cfg() -> Config {
     CONFIG.with(|c| c.borrow().clone()).expect("settings are loaded at start")
 }
 
@@ -279,6 +283,7 @@ fn main() {
         return;
     }
     let after_update = args.iter().any(|a| a == "--after");
+    identity::adopt();
     if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) {
         wait_for_exit(pid);
     }
@@ -373,6 +378,11 @@ fn main() {
         // Updates: the first look 20 seconds in, then every half hour (it
         // only goes to GitHub once per morning and once per evening).
         SetTimer(Some(hwnd), TIMER_UPDATE, 20_000, None);
+        // The greeting: the start menu with "Get Started" and your recents,
+        // once the dock is in place (not after an update, nor over the tour).
+        if config.start_menu_on_launch && !after_update {
+            SetTimer(Some(hwnd), TIMER_GREET, 900, None);
+        }
         guard::spawn();
         guard::watch_ui();
         util::trim_memory();
@@ -915,6 +925,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER => {
             match wp.0 {
                 TIMER_WAIT => wait_tick(),
+                TIMER_GREET => {
+                    let _ = KillTimer(Some(hwnd), TIMER_GREET);
+                    if !panels::is_open() {
+                        dock::greet();
+                    }
+                }
                 TIMER_UPDATE => {
                     SetTimer(Some(hwnd), TIMER_UPDATE, 30 * 60 * 1000, None);
                     if cfg().check_updates {

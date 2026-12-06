@@ -32,11 +32,10 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
-    "Glint Setup: install Glint for your account with Start menu and desktop shortcuts, and remove it from Windows' Installed apps.",
-    "Updates: Glint checks GitHub every morning and evening and offers new versions; one click downloads, verifies and installs it.",
-    "Settings \u{203A} Updates shows what you have, when it last checked, and has Check now.",
-    "Right-clicking an app in the dock's ^ popup keeps the popup open while that app's menu is up.",
-    "If Glint ever crashes or stops responding, the Windows taskbar now comes back on its own.",
+    "Window previews: hover an open app in the dock to see its windows live; click one to switch, \u{00D7} to close.",
+    "The dock's ^ turns over while its popup is open, and back when it closes.",
+    "Glint greets you with the start menu when it starts: \u{201C}Get Started\u{201D} and your recents.",
+    "Glint is a proper Windows app now: its own name in notifications, \u{201C}glint\u{201D} in Win+R, and Install in Settings \u{203A} About for copies that aren't installed.",
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
@@ -78,6 +77,8 @@ enum Action {
     GitHub,
     CheckUpdates,
     InstallUpdate,
+    Install,
+    ClearRecents,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +117,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
     match section {
         0 => vec![
             row("start_at_login", "Start Glint when you sign in", "Glint's dock and widgets right after sign-in", Control::Toggle(c.start_at_login)),
+            row("start_menu_on_launch", "Open the start menu on start", "Glint greets you with search and your recent apps and files", Control::Toggle(c.start_menu_on_launch)),
             row(
                 "fast_startup",
                 "Start sooner after sign-in",
@@ -159,6 +161,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 Control::Toggle(c.dock_autohide),
             ),
             row("dock_media", "Show what's playing", "Cover, song and controls on the right of the dock", Control::Toggle(c.dock_media)),
+            row("previews", "Window previews", "Hover an open app to see its windows; click one to switch, \u{00D7} to close", Control::Toggle(c.previews)),
             button(
                 "Kept apps",
                 "Drag icons along the dock to rearrange them; drag one up off the dock to remove it",
@@ -220,7 +223,10 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             if !config::ENGINES.iter().any(|(_, u)| *u == c.search_url) {
                 engines.push(("Custom".into(), c.search_url.clone()));
             }
-            vec![row("search_url", "Search the web with", "Where searches from the start menu open, in Dungaw", Control::Choice(engines, c.search_url.clone()))]
+            vec![
+                row("search_url", "Search the web with", "Where searches from the start menu open, in Dungaw", Control::Choice(engines, c.search_url.clone())),
+                button("Recents", "What you opened from the start menu, shown below Dungaw and Pane", "Clear", Action::ClearRecents),
+            ]
         }
         7 => vec![
             row("hotkey_search", "Search", "Opens search anywhere", Control::Hotkey(hotkey_text(&c.hotkey_search))),
@@ -253,7 +259,16 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             ]
         }
         _ => vec![
-            row("", &format!("Glint {}", util::version()), "\u{00A9} 2026 neilmartinmolina \u{00B7} MIT License", Control::Info),
+            if crate::identity::installed() {
+                row("", &format!("Glint {}", util::version()), "Installed for you \u{00B7} \u{00A9} 2026 neilmartinmolina \u{00B7} MIT License", Control::Info)
+            } else {
+                button(
+                    &format!("Glint {} (not installed)", util::version()),
+                    "Install it for a Start menu entry, Win+R \u{201C}glint\u{201D} and Installed apps",
+                    "Install",
+                    Action::Install,
+                )
+            },
             button("GitHub", "github.com/neilmartinmolina/glint: source, issues and releases", "Open", Action::GitHub),
             button("What's new", "The changes in this version", "Show", Action::WhatsNew),
             button("Welcome tour", "The short introduction from the first start", "Start tour", Action::Tour),
@@ -700,6 +715,13 @@ fn do_action(a: Action) {
         }
         Action::CheckUpdates => crate::updater::check(crate::main_window(), crate::WM_UPDATE_CHECKED),
         Action::InstallUpdate => crate::updater::install(crate::main_window(), crate::WM_UPDATE_STAGED),
+        Action::ClearRecents => crate::recents::clear(),
+        Action::Install => {
+            // Glint Setup is this same exe; it takes over from here.
+            if let Ok(me) = std::env::current_exe() {
+                let _ = std::process::Command::new(me).arg("--install").spawn();
+            }
+        }
         Action::GitHub => {
             util::shell_open(REPO_URL);
         }

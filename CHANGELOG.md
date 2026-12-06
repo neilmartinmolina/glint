@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.7
+
+- Window previews: hover an open app in the dock for a live picture of each of its windows; click
+  one to switch to it, × or middle-click to close it (Settings › Dock).
+- The dock's ^ turns over to point down while its popup or panels are open, and back when they
+  close.
+- Greeting: when Glint starts, the start menu opens with "Get Started" in the box and your recents
+  below (Settings › General). Recents are what you opened from the start menu plus Windows' recent
+  files; clear them in Settings › Search.
+- Glint as an app: its own app identity for its windows, notifications and Start menu shortcut,
+  `glint` in Win+R, and Installed apps shows the version it updated to. A copy that isn't
+  installed offers Install in Settings › About.
+- The installer is now just `Glint-Setup.exe`.
+
 ## 0.5.6
 
 - Glint Setup (`Glint-0.5.6-setup.exe`): installs for the current user into

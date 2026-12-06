@@ -2,8 +2,8 @@
 # Glint, https://github.com/neilmartinmolina/glint
 # Copyright (c) 2026 neilmartinmolina. MIT License, see LICENSE.
 #
-# Publishes a GitHub release with the setup and portable exes attached:
-#   bash scripts/release.sh 0.5.6
+# Publishes a GitHub release with Glint-Setup.exe and the portable exe attached:
+#   bash scripts/release.sh 0.5.7
 #
 # It uses the GitHub sign-in Git already has on this PC (the one `git push`
 # uses), only for this repository, and never prints or saves it.
@@ -79,7 +79,8 @@ upload() {
   printf '%s' "$out" | grep -q '"browser_download_url"' || { echo "  GitHub said:"; printf '%s\n' "$out" | head -10; }
 }
 # Everything for this version: the setup, the portable exe and their checksums.
-for f in release/Glint-"$VERSION"-*; do
+for f in release/Glint-"$VERSION"-* release/Glint-Setup.exe release/Glint-Setup.exe.sha256; do
+  [ -f "$f" ] || continue
   case "$f" in *-notes.md) continue ;; esac
   upload "$f"
 done

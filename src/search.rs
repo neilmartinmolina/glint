@@ -191,8 +191,7 @@ pub fn create(hinst: HINSTANCE) {
         )
         .unwrap_or_default();
         let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
-        let cue = wide("Search apps, folders, or the web");
-        SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
+        set_cue(edit, CUE);
 
         POPUP.with(|p| {
             *p.borrow_mut() = Some(Popup {
@@ -207,6 +206,29 @@ pub fn create(hinst: HINSTANCE) {
             })
         });
     }
+}
+
+const CUE: &str = "Search apps, folders, or the web";
+
+thread_local! {
+    /// Opened as the greeting ("Get Started") when Glint started.
+    static GREETING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn set_cue(edit: HWND, text: &str) {
+    let cue = wide(text);
+    unsafe {
+        SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
+    }
+}
+
+/// Opens as Glint's greeting: "Get Started" in the box, recents below.
+pub fn show_greeting(anchor: Option<(i32, i32)>) {
+    if let Some(edit) = with_popup(|p| p.edit) {
+        set_cue(edit, "Get Started");
+        GREETING.with(|g| g.set(true));
+    }
+    show_at(anchor);
 }
 
 pub fn is_visible() -> bool {
@@ -279,6 +301,11 @@ pub fn show_at(anchor: Option<(i32, i32)>) {
 }
 
 pub fn hide() {
+    if GREETING.with(|g| g.replace(false)) {
+        if let Some(edit) = with_popup(|p| p.edit) {
+            set_cue(edit, CUE);
+        }
+    }
     if let Some(hwnd) = with_popup(|p| p.hwnd) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -404,6 +431,9 @@ pub fn build(text: &str, cfg: &Config) -> Vec<Item> {
         if cfg.dungaw.is_some() && cfg.pane.is_some() {
             items.push(item("Arrange Pane and Dungaw side by side", "Glint", Act::Arrange));
         }
+        // Your recents along the bottom.
+        let room = MAX_ROWS.saturating_sub(items.len());
+        items.extend(crate::recents::list(room));
         return items;
     }
 
@@ -560,13 +590,16 @@ fn move_selection(delta: i32) {
 }
 
 fn choose(index: Option<usize>) {
-    let act = with_popup(|p| {
+    let chosen = with_popup(|p| {
         let i = index.unwrap_or(p.sel);
-        p.items.get(i).map(|it| it.act.clone())
+        p.items.get(i).cloned()
     })
     .flatten();
     hide();
-    if let Some(act) = act {
+    if let Some(it) = &chosen {
+        crate::recents::add(it);
+    }
+    if let Some(act) = chosen.map(|it| it.act) {
         RUN.with(|r| {
             if let Ok(r) = r.try_borrow() {
                 if let Some(run) = r.as_ref() {

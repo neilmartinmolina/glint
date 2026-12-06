@@ -51,6 +51,10 @@ pub struct Config {
     pub dock_autohide: bool,
     /// Show what's playing in the dock.
     pub dock_media: bool,
+    /// Live window previews when hovering an open app in the dock.
+    pub previews: bool,
+    /// Open the start menu ("Get Started") when Glint starts.
+    pub start_menu_on_launch: bool,
     /// Minimize other windows when Glint starts (the switch to Glint).
     pub minimize_on_start: bool,
     /// Close other widget apps when Glint starts, and which ones.
@@ -111,6 +115,10 @@ windows_key = glint
 dock_size = medium
 dock_autohide = true
 dock_media = true
+# Live previews of an app's windows when you hover it in the dock.
+previews = true
+# Open the start menu, with your recents, when Glint starts.
+start_menu_on_launch = true
 
 # Minimize all windows when Glint starts (and after it updates).
 minimize_on_start = true
@@ -276,6 +284,8 @@ pub fn parse(text: &str) -> Config {
                 _ => false,
             },
             "dock_media" => boolean(&value).map(|v| c.dock_media = v).is_some(),
+            "previews" => boolean(&value).map(|v| c.previews = v).is_some(),
+            "start_menu_on_launch" => boolean(&value).map(|v| c.start_menu_on_launch = v).is_some(),
             "pinned" => {
                 c.pinned = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
                 true
@@ -328,6 +338,8 @@ fn parse_defaults() -> Config {
         dock_size: 1.0,
         dock_autohide: true,
         dock_media: true,
+        previews: true,
+        start_menu_on_launch: true,
         minimize_on_start: true,
         close_widget_apps: true,
         check_updates: true,

@@ -36,6 +36,9 @@ const TIMER_SLOW: usize = 2;
 const TIMER_ANIM: usize = 3;
 const TIMER_PEEK: usize = 4;
 const TIMER_ZOOM: usize = 5;
+const TIMER_CHEVRON: usize = 6;
+/// How long the ^ takes to turn over.
+const CHEVRON_MS: f32 = 180.0;
 
 /// How long the slide in or out takes.
 const SLIDE: Duration = Duration::from_millis(220);
@@ -136,6 +139,9 @@ struct Dock {
     status_ticks: u32,
     drag: Option<Drag>,
     config: Option<Config>,
+    /// The ^: 0 points up (closed), 1 points down (open), animated between.
+    chevron: f32,
+    chevron_anim: Option<(f32, f32, Instant)>,
 }
 
 /// An app icon being dragged along the dock.
@@ -248,6 +254,8 @@ pub fn create(hinst: HINSTANCE) {
                 status_ticks: 0,
                 drag: None,
                 config: None,
+                chevron: 0.0,
+                chevron_anim: None,
             })
         });
         // Watch windows opening, closing, minimizing and taking focus.
@@ -312,11 +320,82 @@ pub fn toggle_start() {
     popups_changed();
 }
 
+/// Opens the start menu as Glint's greeting when it starts.
+pub fn greet() {
+    if crate::search::is_visible() {
+        return;
+    }
+    let on = with(|d| d.enabled && !d.hidden_for_fullscreen).unwrap_or(false);
+    crate::search::show_greeting(if on { start_anchor() } else { None });
+    popups_changed();
+}
+
 /// A popup (start menu, tray) opened or closed: show or tuck the dock.
 pub fn popups_changed() {
     if let Some(hwnd) = with(|d| d.hwnd) {
         place(hwnd);
+        turn_chevron(hwnd);
     }
+}
+
+/// Whether the ^ stands for something open (its popup or one of its panels).
+fn tray_open() -> bool {
+    tray::popup_visible() || matches!(flyouts::visible_kind(), Some(Kind::Network | Kind::Sound | Kind::Battery))
+}
+
+/// Starts turning the ^ toward where it should point.
+fn turn_chevron(hwnd: HWND) {
+    let target = if tray_open() { 1.0 } else { 0.0 };
+    let start = with(|d| {
+        let now = d.chevron;
+        let heading = d.chevron_anim.map(|(_, to, _)| to).unwrap_or(now);
+        if (heading - target).abs() < f32::EPSILON {
+            return false;
+        }
+        d.chevron_anim = Some((now, target, Instant::now()));
+        true
+    })
+    .unwrap_or(false);
+    if start {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_CHEVRON, 15, None);
+        }
+    }
+}
+
+fn chevron_tick(hwnd: HWND) {
+    let done = with(|d| {
+        let Some((from, to, t0)) = d.chevron_anim else { return true };
+        let t = (t0.elapsed().as_secs_f32() * 1000.0 / CHEVRON_MS).min(1.0);
+        // Ease out: quick start, gentle landing.
+        let e = 1.0 - (1.0 - t).powi(3);
+        d.chevron = from + (to - from) * e;
+        if t >= 1.0 {
+            d.chevron = to;
+            d.chevron_anim = None;
+        }
+        t >= 1.0
+    })
+    .unwrap_or(true);
+    unsafe {
+        if done {
+            let _ = KillTimer(Some(hwnd), TIMER_CHEVRON);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// The ^ in `r`, turned `turn` of the way over (0 up, 1 down).
+unsafe fn draw_chevron(dc: HDC, r: RECT, turn: f32, scale: f32, color: COLORREF) {
+    let (cx, cy) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+    let (w, h) = (5.0 * scale, 2.6 * scale);
+    let a = turn * std::f32::consts::PI;
+    let (sin, cos) = a.sin_cos();
+    let pts: Vec<(f32, f32)> = [(-w, h), (0.0, -h), (w, h)]
+        .iter()
+        .map(|&(x, y)| (cx + x * cos - y * sin, cy + x * sin + y * cos))
+        .collect();
+    crate::gfx::lines_f(dc, &pts, 1.6 * scale, color);
 }
 
 /// The point the start menu hangs from: above the start button.
@@ -896,6 +975,36 @@ pub fn status_changed() {
     repaint();
 }
 
+/// Re-reads the open windows shortly (a preview closed one).
+pub fn refresh_soon() {
+    if let Some(hwnd) = with(|d| d.hwnd) {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_REFRESH, 400, None);
+        }
+    }
+}
+
+/// Previews for an open app under the pointer, or none.
+fn preview_for(spot: Option<Spot>) {
+    let target = with(|d| match spot {
+        Some(Spot::App(i)) => d.items.get(i).filter(|it| !it.windows.is_empty()).map(|it| {
+            let g = geometry(d);
+            let r = g.apps.get(i).copied().unwrap_or_default();
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(d.hwnd, &mut wr);
+            }
+            (it.windows.clone(), wr.left + (r.left + r.right) / 2, wr.top, d.scale)
+        }),
+        _ => None,
+    })
+    .flatten();
+    match target {
+        Some((windows, cx, top, scale)) => crate::preview::hover(windows, cx, top, scale),
+        None => crate::preview::unhover(),
+    }
+}
+
 /// Called when an app adds, changes or removes a tray icon.
 pub fn refresh_tray() {
     if let Some(hwnd) = with(|d| d.hwnd) {
@@ -1224,6 +1333,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_pos(lp);
+            crate::preview::hide();
             if let Some(Spot::App(i)) = with(|d| spot_at(d, x, y)).flatten() {
                 with(|d| d.drag = Some(Drag { index: i, start_x: x, x, y, active: false }));
                 let _ = SetCapture(hwnd);
@@ -1285,7 +1395,10 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             });
             if let Some((true, spot)) = changed {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                preview_for(spot);
                 match spot {
+                    // While previews are up they say it all.
+                    Some(Spot::App(_)) if crate::preview::is_visible() => hide_label(),
                     Some(s) => show_label(s),
                     None => hide_label(),
                 }
@@ -1297,6 +1410,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 d.tracking = false;
                 d.hover = None;
             });
+            crate::preview::unhover();
             hide_label();
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
@@ -1337,6 +1451,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let (x, y) = mouse_pos(lp);
             if let Some(spot) = with(|d| spot_at(d, x, y)).flatten() {
                 hide_label();
+                crate::preview::hide();
                 context_menu(spot);
             }
             LRESULT(0)
@@ -1346,6 +1461,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 TIMER_ANIM => animate(hwnd),
                 TIMER_PEEK => peek_tick(hwnd),
                 TIMER_ZOOM => check_front_zoom(hwnd),
+                TIMER_CHEVRON => chevron_tick(hwnd),
                 TIMER_REFRESH => {
                     let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
                     refresh();
@@ -1600,12 +1716,12 @@ unsafe fn paint(hwnd: HWND) {
         }
 
         // ^ (Wi-Fi, sound, battery, tray icons) and the clock.
-        let open = tray::popup_visible() || matches!(flyouts::visible_kind(), Some(Kind::Network | Kind::Sound | Kind::Battery));
+        let open = tray_open();
         let hot = d.hover == Some(Spot::Tray) || open;
         if hot {
             hover_bg(g.tray);
         }
-        text(mem, "\u{E70E}", g.tray, f.icon, if hot { ACCENT } else { TEXT }, DT_CENTER);
+        draw_chevron(mem, g.tray, d.chevron, d.scale, if hot { ACCENT } else { TEXT });
         let calendar_open = flyouts::visible_kind() == Some(Kind::Calendar);
         if d.hover == Some(Spot::Clock) || calendar_open {
             hover_bg(g.clock);

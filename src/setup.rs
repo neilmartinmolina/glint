@@ -78,6 +78,9 @@ fn make_shortcut(link: &Path, target: &Path) -> bool {
         if let Some(dir) = target.parent() {
             let _ = sl.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()));
         }
+        if let Ok(store) = sl.cast::<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore>() {
+            crate::identity::stamp_shortcut(&store);
+        }
         let Ok(pf) = sl.cast::<IPersistFile>() else { return false };
         if let Some(parent) = link.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -132,6 +135,7 @@ fn install(start_at_login: bool, desktop: bool) -> Result<PathBuf, String> {
     util::reg_set_dword(UNINSTALL_KEY, "NoModify", 1);
     util::reg_set_dword(UNINSTALL_KEY, "NoRepair", 1);
     util::reg_set_dword(UNINSTALL_KEY, "EstimatedSize", size_kb);
+    crate::identity::register_app_path(&t);
 
     // Settings: create the file with its comments, then the sign-in choice.
     let _ = crate::config::load();
@@ -165,6 +169,7 @@ pub fn uninstall() {
         util::reg_delete(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec");
         util::reg_delete(GLINT_KEY, "SetStartupDelay");
     }
+    crate::identity::forget();
     let _ = std::fs::remove_file(start_menu_link());
     let _ = std::fs::remove_file(desktop_link());
     unsafe {
