@@ -96,6 +96,13 @@ fn install(start_at_login: bool, desktop: bool) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
     let target = dir.join("Glint.exe");
     stop_running_glint();
+    // The version being replaced stays as the fallback, if it's older.
+    if let Some(v) = crate::versions::file_version(&target) {
+        if crate::versions::newer(&util::version(), &v) {
+            let _ = std::fs::copy(&target, dir.join(crate::versions::PREV));
+            crate::versions::clear_bad();
+        }
+    }
     // The old copy may take a moment to let go of its file.
     let mut copied = Err(String::new());
     for _ in 0..20 {

@@ -2,8 +2,8 @@
 # Glint, https://github.com/neilmartinmolina/glint
 # Copyright (c) 2026 neilmartinmolina. MIT License, see LICENSE.
 #
-# Publishes a GitHub release with Glint-Setup.exe and the portable exe attached:
-#   bash scripts/release.sh 0.5.7
+# Publishes a GitHub release with Glint-Setup.exe attached:
+#   bash scripts/release.sh 0.5.8
 #
 # It uses the GitHub sign-in Git already has on this PC (the one `git push`
 # uses), only for this repository, and never prints or saves it.
@@ -12,8 +12,9 @@ set -euo pipefail
 VERSION="${1:?Give the version, e.g. bash scripts/release.sh 0.5.3}"
 REPO="neilmartinmolina/glint"
 cd "$(dirname "$0")/.."
-EXE="release/Glint-$VERSION-x64.exe"
-SUM="$EXE.sha256"
+# The one download: Glint-Setup.exe (installs, or updates an install; Glint's
+# updater uses it too, checked against the SHA-256 GitHub lists for it).
+EXE="release/Glint-Setup.exe"
 NOTES_FILE="release/Glint-$VERSION-notes.md"
 
 [ -f "$EXE" ] || { echo "Missing $EXE"; exit 1; }
@@ -78,12 +79,7 @@ upload() {
   echo "  GitHub status $(printf '%s' "$out" | tail -1)"
   printf '%s' "$out" | grep -q '"browser_download_url"' || { echo "  GitHub said:"; printf '%s\n' "$out" | head -10; }
 }
-# Everything for this version: the setup, the portable exe and their checksums.
-for f in release/Glint-"$VERSION"-* release/Glint-Setup.exe release/Glint-Setup.exe.sha256; do
-  [ -f "$f" ] || continue
-  case "$f" in *-notes.md) continue ;; esac
-  upload "$f"
-done
+upload "$EXE"
 
 echo "Done: $(printf '%s' "$RESPONSE" | field html_url)"
 read -rp "Press Enter to close..." _ || true

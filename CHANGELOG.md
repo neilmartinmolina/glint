@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.8
+
+- One Glint at a time, and the newest wins: starting a newer version takes over from an older one
+  that's running; an older or the same version just opens the running one's search.
+- Fallback: installing or updating keeps the version it replaces as `Glint.prev.exe`. If the new
+  version crashes while starting, or twice in ten minutes, the earlier one takes over and the
+  updater doesn't offer the crashing version again; Settings › About has Try again. A one-off
+  crash later on just restarts Glint.
+- Releases carry only `Glint-Setup.exe`; updates download it and check it against the SHA-256
+  GitHub lists for it.
+
 ## 0.5.7
 
 - Window previews: hover an open app in the dock for a live picture of each of its windows; click

@@ -75,6 +75,7 @@ pub fn run(pid: u32) {
     let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
         return;
     };
+    let started = Instant::now();
     let mut hung_since: Option<Instant> = None;
     let mut gave_back_for_hang = false;
     loop {
@@ -116,6 +117,22 @@ pub fn run(pid: u32) {
     }
     util::log(&format!("guard: Glint ended unexpectedly ({}); showing the Windows taskbar", describe(code)));
     give_back();
+    // Crashed right at start, or twice in ten minutes: the version before
+    // takes over. A one-off crash later on: start this one again.
+    let repeated = crate::versions::note_crash();
+    let at_start = started.elapsed() < Duration::from_secs(90);
+    if at_start || repeated {
+        let why = if at_start { "it crashed while starting" } else { "it crashed twice in ten minutes" };
+        if crate::versions::fall_back(&format!("Glint {} {why}", util::version())) {
+            return;
+        }
+    }
+    if !at_start {
+        if let Ok(me) = std::env::current_exe() {
+            util::log("guard: starting Glint again");
+            let _ = std::process::Command::new(me).spawn();
+        }
+    }
 }
 
 fn describe(code: u32) -> String {

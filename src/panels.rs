@@ -32,10 +32,9 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
-    "Window previews: hover an open app in the dock to see its windows live; click one to switch, \u{00D7} to close.",
-    "The dock's ^ turns over while its popup is open, and back when it closes.",
-    "Glint greets you with the start menu when it starts: \u{201C}Get Started\u{201D} and your recents.",
-    "Glint is a proper Windows app now: its own name in notifications, \u{201C}glint\u{201D} in Win+R, and Install in Settings \u{203A} About for copies that aren't installed.",
+    "Only one Glint runs at a time, and the newest version always wins.",
+    "If a new version crashes, Glint goes back to the version before it by itself; Settings \u{203A} About lets you try the new one again.",
+    "Releases are now just Glint-Setup.exe, which installs or updates Glint.",
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
@@ -79,6 +78,7 @@ enum Action {
     InstallUpdate,
     Install,
     ClearRecents,
+    RetryNewer,
 }
 
 #[derive(Clone, Debug)]
@@ -259,7 +259,14 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             ]
         }
         _ => vec![
-            if crate::identity::installed() {
+            if let (true, Some(bad)) = (crate::versions::is_fallback(), crate::versions::bad()) {
+                button(
+                    &format!("Glint {} (fallback)", util::version()),
+                    &format!("Glint {bad} kept crashing, so the version before it took over"),
+                    "Try again",
+                    Action::RetryNewer,
+                )
+            } else if crate::identity::installed() {
                 row("", &format!("Glint {}", util::version()), "Installed for you \u{00B7} \u{00A9} 2026 neilmartinmolina \u{00B7} MIT License", Control::Info)
             } else {
                 button(
@@ -716,6 +723,13 @@ fn do_action(a: Action) {
         Action::CheckUpdates => crate::updater::check(crate::main_window(), crate::WM_UPDATE_CHECKED),
         Action::InstallUpdate => crate::updater::install(crate::main_window(), crate::WM_UPDATE_STAGED),
         Action::ClearRecents => crate::recents::clear(),
+        Action::RetryNewer => {
+            // Give the newer version another go: it takes over from this one.
+            crate::versions::clear_bad();
+            if let Some(main_exe) = crate::versions::exe_dir().map(|d| d.join("Glint.exe")) {
+                let _ = std::process::Command::new(main_exe).spawn();
+            }
+        }
         Action::Install => {
             // Glint Setup is this same exe; it takes over from here.
             if let Ok(me) = std::env::current_exe() {

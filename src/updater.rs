@@ -25,6 +25,8 @@ pub struct Release {
     pub version: String,
     pub exe_url: String,
     pub sha_url: Option<String>,
+    /// The SHA-256 GitHub lists for the file.
+    pub digest: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +85,11 @@ pub fn check(hwnd: HWND, msg: u32) {
         util::reg_set_string(GLINT_KEY, "UpdateSlot", &format!("{} {}", slot(), util::version()));
         util::reg_set_string(GLINT_KEY, "UpdateLastChecked", &format!("{}, {}", status::long_date(), status::clock_time()));
         match result {
+            // The version that kept crashing here isn't offered again.
+            Some(r) if crate::versions::bad().as_deref() == Some(r.version.as_str()) => {
+                util::log(&format!("update: {} is the version that crashed here; staying on {}", r.version, util::version()));
+                set(State::UpToDate);
+            }
             Some(r) if newer(&r.version, &util::version()) => {
                 util::log(&format!("update: {} is available", r.version));
                 set(State::Available(r));
@@ -103,23 +110,35 @@ pub fn check(hwnd: HWND, msg: u32) {
     });
 }
 
-/// The latest release and its exe (the portable "-x64.exe", else any .exe).
+/// The latest release and its exe: Glint-Setup.exe (the same program as
+/// Glint.exe), else whatever exe it has.
 fn latest() -> Option<Release> {
     let json = net::get_text(LATEST)?;
     let tag = text::json_string(&json, "tag_name")?;
     let version = tag.trim_start_matches('v').to_string();
-    let urls: Vec<String> = json
-        .split("\"browser_download_url\":")
-        .skip(1)
-        .filter_map(|s| text::json_string(&format!("\"u\":{s}"), "u"))
+    // Each asset's "digest" comes before its "browser_download_url".
+    let parts: Vec<&str> = json.split("\"browser_download_url\":").collect();
+    let assets: Vec<(String, Option<String>)> = (1..parts.len())
+        .filter_map(|i| {
+            let url = text::json_string(&format!("\"u\":{}", parts[i]), "u")?;
+            let before = parts[i - 1];
+            // "digest": "sha256:…" (with or without a space).
+            let digest = before.rfind("\"digest\"").and_then(|at| {
+                let rest = &before[at..];
+                let hex = &rest[rest.find("sha256:").filter(|i| *i < 24)? + 7..];
+                Some(hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase())
+            });
+            Some((url, digest.filter(|d| d.len() == 64)))
+        })
         .collect();
-    let exe_url = urls
+    let (exe_url, digest) = assets
         .iter()
-        .find(|u| u.ends_with("-x64.exe"))
-        .or_else(|| urls.iter().find(|u| u.ends_with(".exe")))?
+        .find(|(u, _)| u.ends_with("/Glint-Setup.exe"))
+        .or_else(|| assets.iter().find(|(u, _)| u.ends_with("-x64.exe")))
+        .or_else(|| assets.iter().find(|(u, _)| u.ends_with(".exe")))?
         .clone();
-    let sha_url = urls.iter().find(|u| *u == &format!("{exe_url}.sha256")).cloned();
-    Some(Release { version, exe_url, sha_url })
+    let sha_url = assets.iter().map(|(u, _)| u).find(|u| *u == &format!("{exe_url}.sha256")).cloned();
+    Some(Release { version, exe_url, sha_url, digest })
 }
 
 /// Whether version `a` is newer than `b` ("0.5.6" vs "0.5.5", "0.4.5.6"…).
@@ -162,9 +181,16 @@ fn stage(r: &Release) -> Result<(), String> {
     if exe.len() < 100_000 || &exe[..2] != b"MZ" {
         return Err("The download wasn't a program".into());
     }
-    if let Some(url) = &r.sha_url {
-        let expected = net::get_text(url).ok_or("Couldn't download the checksum")?;
-        let expected = expected.split_whitespace().next().unwrap_or("").to_lowercase();
+    // Checked against GitHub's own SHA-256 for the file, or a .sha256 file.
+    let expected = match (&r.digest, &r.sha_url) {
+        (Some(d), _) => Some(d.clone()),
+        (None, Some(url)) => {
+            let t = net::get_text(url).ok_or("Couldn't download the checksum")?;
+            Some(t.split_whitespace().next().unwrap_or("").to_lowercase())
+        }
+        (None, None) => None,
+    };
+    if let Some(expected) = expected {
         let actual = net::sha256_hex(&exe).ok_or("Couldn't check the download")?;
         if expected != actual {
             return Err("The download didn't match its checksum".into());

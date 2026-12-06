@@ -35,6 +35,7 @@ mod tray;
 mod updater;
 mod wifi;
 mod util;
+mod versions;
 mod weather;
 mod widgets;
 
@@ -76,7 +77,7 @@ const TIMER_CONFIG: usize = 12;
 const TIMER_UPDATE: usize = 13;
 const TIMER_GREET: usize = 14;
 
-const MAIN_CLASS: PCWSTR = w!("GlintMain");
+pub(crate) const MAIN_CLASS: PCWSTR = w!("GlintMain");
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const SERIALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize";
 const GLINT_KEY: &str = r"Software\Glint";
@@ -134,9 +135,10 @@ fn sibling(name: &str) -> Option<std::path::PathBuf> {
     std::env::current_exe().ok()?.parent().map(|d| d.join(name))
 }
 
+/// The exe an update replaced becomes the fallback (Glint.prev.exe).
 fn remove_old_exe() {
     if let Some(old) = sibling("Glint.old.exe") {
-        let _ = std::fs::remove_file(old);
+        versions::keep_old(&old);
     }
 }
 
@@ -158,6 +160,17 @@ fn try_update() -> bool {
     let settled = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(2));
     if meta.len() < 100_000 || !settled {
         return false;
+    }
+    // Running as the fallback (Glint.prev.exe): the update replaces the
+    // Glint.exe that crashed, and starts that.
+    if versions::is_fallback() {
+        let Some(main_exe) = sibling("Glint.exe") else { return false };
+        if std::fs::rename(&new, &main_exe).is_err() {
+            return false;
+        }
+        versions::clear_bad();
+        util::log("update: new build replaces the one that crashed");
+        return std::process::Command::new(&main_exe).args(["--after", &std::process::id().to_string()]).spawn().is_ok();
     }
     let Some(old) = sibling("Glint.old.exe") else { return false };
     let _ = std::fs::remove_file(&old);
@@ -288,15 +301,42 @@ fn main() {
         wait_for_exit(pid);
     }
     remove_old_exe();
+    // This version kept crashing: the one before runs instead.
+    if versions::hand_over_if_bad() {
+        return;
+    }
 
     unsafe {
-        // One Glint at a time: a second launch just opens the search box.
-        let _mutex = CreateMutexW(None, true, w!("Local\\Glint.Running"));
+        // One Glint at a time, and the newest wins: an older one running
+        // makes way; a newer (or the same) one just opens its search box.
+        let mut _mutex = CreateMutexW(None, true, w!("Local\\Glint.Running"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(h) = FindWindowW(MAIN_CLASS, None) {
-                let _ = PostMessageW(Some(h), WM_SHOW_SEARCH, WPARAM(0), LPARAM(0));
+            let me = util::version();
+            let take_over = match versions::running() {
+                Some((h, pid, theirs)) if versions::newer(&me, &theirs) && versions::bad().as_deref() != Some(me.as_str()) => {
+                    util::log(&format!("taking over from Glint {theirs}"));
+                    let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    wait_for_exit(pid);
+                    true
+                }
+                Some((h, _, theirs)) => {
+                    util::log(&format!("Glint {theirs} is already running; leaving it"));
+                    let _ = PostMessageW(Some(h), WM_SHOW_SEARCH, WPARAM(0), LPARAM(0));
+                    false
+                }
+                None => false,
+            };
+            if !take_over {
+                return;
             }
-            return;
+            if let Ok(m) = &_mutex {
+                let _ = windows::Win32::Foundation::CloseHandle(*m);
+            }
+            _mutex = CreateMutexW(None, true, w!("Local\\Glint.Running"));
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                // The old one didn't let go in time; try once more shortly.
+                std::thread::sleep(Duration::from_secs(2));
+            }
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         gfx::startup();
@@ -313,7 +353,7 @@ fn main() {
         let hwnd = match CreateWindowExW(
             WS_EX_TOOLWINDOW,
             MAIN_CLASS,
-            w!("Glint"),
+            &windows::core::HSTRING::from(format!("Glint {}", util::version())),
             WS_POPUP,
             0,
             0,
