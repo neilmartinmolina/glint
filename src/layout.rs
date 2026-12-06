@@ -212,14 +212,14 @@ pub fn arrange(cfg: &Config, layout: Layout, pane: Option<HWND>, dungaw: Option<
 }
 
 unsafe fn maximize(h: HWND) {
-    let _ = ShowWindow(h, SW_MAXIMIZE);
+    let _ = ShowWindowAsync(h, SW_MAXIMIZE);
 }
 
 /// Moves a window so its visible edges (not Windows' invisible resize
 /// borders) land exactly on `r`.
 unsafe fn place(h: HWND, r: RECT) {
     if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
-        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = ShowWindowAsync(h, SW_RESTORE);
     }
     let mut outer = RECT::default();
     let _ = GetWindowRect(h, &mut outer);
@@ -245,7 +245,7 @@ unsafe fn place(h: HWND, r: RECT) {
         r.top - t,
         (r.right - r.left) + l + rr,
         (r.bottom - r.top) + t + b,
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
     );
 }
 
@@ -253,7 +253,7 @@ unsafe fn place(h: HWND, r: RECT) {
 pub fn bring_forward(h: HWND) {
     unsafe {
         if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = ShowWindowAsync(h, SW_RESTORE);
         }
         util::force_foreground(h);
     }
@@ -268,19 +268,14 @@ pub fn bring_forward(h: HWND) {
 pub fn set_windows_ui(visible: bool, reserve_bottom: i32, saved: &mut Option<RECT>) {
     unsafe {
         for h in taskbars() {
-            let _ = ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindowAsync(h, if visible { SW_SHOW } else { SW_HIDE });
         }
         if let Some(icons) = desktop_icons() {
-            let _ = ShowWindow(icons, if visible { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindowAsync(icons, if visible { SW_SHOW } else { SW_HIDE });
         }
         if visible {
-            if let Some(mut r) = saved.take() {
-                let _ = SystemParametersInfoW(
-                    SPI_SETWORKAREA,
-                    0,
-                    Some((&mut r as *mut RECT).cast()),
-                    SPIF_SENDCHANGE,
-                );
+            if let Some(r) = saved.take() {
+                apply_work_area(r);
             }
         } else {
             let mut current = RECT::default();
@@ -290,7 +285,7 @@ pub fn set_windows_ui(visible: bool, reserve_bottom: i32, saved: &mut Option<REC
             }
             let mut area = primary_monitor_rect();
             area.bottom -= reserve_bottom;
-            let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut area as *mut RECT).cast()), SPIF_SENDCHANGE);
+            apply_work_area(area);
         }
     }
     util::log(if visible { "Windows taskbar shown" } else { "Windows taskbar hidden" });
@@ -305,9 +300,26 @@ pub fn set_work_area_reserve(reserve_bottom: i32) {
     unsafe {
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut current as *mut RECT).cast()), Default::default());
         if current != area {
-            let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut area as *mut RECT).cast()), SPIF_SENDCHANGE);
+            apply_work_area(area);
         }
     }
+}
+
+/// Sets the work area. Telling every app about it waits on each of them,
+/// so it happens off Glint's window thread: a frozen app can't freeze Glint.
+fn apply_work_area(r: RECT) {
+    let set = move || unsafe {
+        let mut r = r;
+        let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut r as *mut RECT).cast()), SPIF_SENDCHANGE);
+    };
+    // Wait a moment so it's normally done before Glint goes on (windows it
+    // places right after see the new area), but never for long.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        set();
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(std::time::Duration::from_millis(1500));
 }
 
 pub fn primary_monitor_rect() -> RECT {
@@ -380,10 +392,10 @@ pub fn is_fullscreen(hwnd: HWND) -> bool {
 pub fn emergency_show_taskbar() {
     unsafe {
         for h in taskbars() {
-            let _ = ShowWindow(h, SW_SHOW);
+            let _ = ShowWindowAsync(h, SW_SHOW);
         }
         if let Some(icons) = desktop_icons() {
-            let _ = ShowWindow(icons, SW_SHOW);
+            let _ = ShowWindowAsync(icons, SW_SHOW);
         }
     }
 }

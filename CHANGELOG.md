@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.6
+
+- Glint Setup (`Glint-0.5.6-setup.exe`): installs for the current user into
+  `%LOCALAPPDATA%\Programs\Glint` with Start menu and optional desktop shortcuts, start at sign-in,
+  and an Installed apps entry that uninstalls it (settings are kept).
+- Updates: checks GitHub Releases every morning and evening, offers new versions in a
+  notification, the tray menu and Settings › Updates; downloads, verifies the SHA-256 and swaps
+  itself in.
+- The ^ popup stays open while a tray app's right-click menu is up (it closes after you pick
+  an item, as the taskbar does).
+- A tiny guard process brings the Windows taskbar, desktop icons and work area back if Glint
+  crashes, is ended, or stops responding for 10 seconds, and logs why.
+- Fixed a crash at startup when a widget had empty text to draw (Windows read from an invalid
+  address). Calls into other apps' windows no longer wait on them, so a frozen app can't freeze
+  Glint, and a crash or freeze now writes where it happened to the log.
+- Weather now shares the same small HTTPS helper as the updater.
+
 ## 0.5.5
 - The dock stays up for maximized windows (browsers, file managers), which now stop just above it.
 - It slides away only for full-screen apps: games, and full-screen video or F11 browsers.

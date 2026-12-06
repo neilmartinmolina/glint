@@ -834,7 +834,7 @@ fn click(spot: Spot) {
                     layout::bring_forward(next);
                 } else {
                     unsafe {
-                        let _ = ShowWindow(fg, SW_MINIMIZE);
+                        let _ = ShowWindowAsync(fg, SW_MINIMIZE);
                     }
                 }
             } else {
@@ -1187,7 +1187,7 @@ pub fn show_label_text(text: &str, cx: i32, top: i32) {
         let old = font.map(|f| SelectObject(dc, f.into()));
         let mut w: Vec<u16> = text.encode_utf16().collect();
         let mut m = RECT { left: 0, top: 0, right: (420.0 * scale) as i32, bottom: 0 };
-        DrawTextW(dc, &mut w, &mut m, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        crate::util::draw_text(dc, &mut w, &mut m, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         if let Some(o) = old {
             SelectObject(dc, o);
         }
@@ -1461,7 +1461,7 @@ unsafe fn text(dc: HDC, s: &str, mut r: RECT, font: HFONT, color: COLORREF, flag
     SelectObject(dc, font.into());
     SetTextColor(dc, color);
     let mut w: Vec<u16> = s.encode_utf16().collect();
-    DrawTextW(dc, &mut w, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    crate::util::draw_text(dc, &mut w, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
 /// The Windows logo: four squares.

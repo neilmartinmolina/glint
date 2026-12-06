@@ -8,7 +8,16 @@ One ~500 KB exe, native Win32 (no web view), a few MB of memory.
 
 > Working name. "Glint" may clash with Microsoft's Viva Glint; check before a public release.
 
-## What it does (v0.5.5)
+## Install
+
+Download `Glint-<version>-setup.exe` from [Releases](https://github.com/neilmartinmolina/glint/releases)
+and run it. Setup installs Glint just for you (no admin) into `%LOCALAPPDATA%\Programs\Glint`,
+adds it to the Start menu (and the desktop if you like), starts it at sign-in, and lists it in
+Settings › Apps › Installed apps, where you can uninstall it. Your settings stay in
+`%APPDATA%\Glint`. Prefer no installer? `Glint-<version>-x64.exe` is the same program; run it
+from any folder.
+
+## What it does (v0.5.6)
 
 - **The dock:** a centered bar at the bottom, Mac style:
   - **Windows logo:** Glint's start menu (the search box, opening upward). Right-click for
@@ -87,7 +96,14 @@ so Glint (and your other startup apps) come up sooner. Setting it back to false 
 
 ## Updating
 
-Drop a new build next to `Glint.exe` named `Glint.new.exe`. The running Glint notices within a
+Glint checks [Releases](https://github.com/neilmartinmolina/glint/releases) once every morning
+and once every evening (turn it off in Settings › Updates). When there's a newer version it says
+so in a notification; click it, the tray menu's **Update to Glint X**, or **Update now** in
+Settings › Updates. Glint downloads the new exe, checks its SHA-256 against the release's
+`.sha256` file, and swaps itself out without you quitting it. Only published releases count:
+pushes to the repo don't update anyone.
+
+By hand: drop a new build next to `Glint.exe` named `Glint.new.exe`. The running Glint notices within a
 few seconds, swaps itself out and restarts; no need to quit it first.
 
 ## Build

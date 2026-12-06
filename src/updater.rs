@@ -1,0 +1,195 @@
+// Glint, https://github.com/neilmartinmolina/glint
+// Copyright (c) 2026 neilmartinmolina. MIT License, see LICENSE.
+
+//! Updates from Glint's GitHub releases.
+//!
+//! Glint looks once in the morning and once in the evening (as soon as it
+//! runs in each half of the day). When a newer release is out it says so;
+//! one click downloads the exe, checks its SHA-256 against the release's
+//! .sha256 file, and drops it next to Glint.exe as Glint.new.exe, where
+//! Glint's self-update swaps it in and restarts.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use crate::{net, status, text, util};
+
+const LATEST: &str = "https://api.github.com/repos/neilmartinmolina/glint/releases/latest";
+const GLINT_KEY: &str = r"Software\Glint";
+
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub version: String,
+    pub exe_url: String,
+    pub sha_url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum State {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Release),
+    Downloading(String),
+    Failed(String),
+}
+
+static STATE: Mutex<State> = Mutex::new(State::Idle);
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+pub fn state() -> State {
+    STATE.lock().map(|s| s.clone()).unwrap_or(State::Idle)
+}
+
+fn set(s: State) {
+    if let Ok(mut slot) = STATE.lock() {
+        *slot = s;
+    }
+}
+
+pub fn last_checked() -> Option<String> {
+    util::reg_get_string(GLINT_KEY, "UpdateLastChecked")
+}
+
+/// "2026-12-06 AM": one check per half day.
+fn slot() -> String {
+    let (y, m, d) = status::today();
+    let hour = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wHour;
+    format!("{y:04}-{m:02}-{d:02} {}", if hour < 12 { "AM" } else { "PM" })
+}
+
+/// Checks if this half of the day hasn't been checked yet. `msg` goes to
+/// `hwnd` when a check finishes.
+pub fn maybe_check(hwnd: HWND, msg: u32) {
+    // Once per morning and evening, and right after Glint itself changed.
+    let stamp = format!("{} {}", slot(), util::version());
+    if util::reg_get_string(GLINT_KEY, "UpdateSlot").as_deref() != Some(stamp.as_str()) {
+        check(hwnd, msg);
+    }
+}
+
+/// Checks now, in the background.
+pub fn check(hwnd: HWND, msg: u32) {
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    set(State::Checking);
+    let target = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = latest();
+        util::reg_set_string(GLINT_KEY, "UpdateSlot", &format!("{} {}", slot(), util::version()));
+        util::reg_set_string(GLINT_KEY, "UpdateLastChecked", &format!("{}, {}", status::long_date(), status::clock_time()));
+        match result {
+            Some(r) if newer(&r.version, &util::version()) => {
+                util::log(&format!("update: {} is available", r.version));
+                set(State::Available(r));
+            }
+            Some(r) => {
+                util::log(&format!("update: up to date (latest release {})", r.version));
+                set(State::UpToDate);
+            }
+            None => {
+                util::log("update: couldn't read the latest release from GitHub");
+                set(State::Failed("Couldn't reach GitHub, or there's no release yet".into()));
+            }
+        }
+        BUSY.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// The latest release and its exe (the portable "-x64.exe", else any .exe).
+fn latest() -> Option<Release> {
+    let json = net::get_text(LATEST)?;
+    let tag = text::json_string(&json, "tag_name")?;
+    let version = tag.trim_start_matches('v').to_string();
+    let urls: Vec<String> = json
+        .split("\"browser_download_url\":")
+        .skip(1)
+        .filter_map(|s| text::json_string(&format!("\"u\":{s}"), "u"))
+        .collect();
+    let exe_url = urls
+        .iter()
+        .find(|u| u.ends_with("-x64.exe"))
+        .or_else(|| urls.iter().find(|u| u.ends_with(".exe")))?
+        .clone();
+    let sha_url = urls.iter().find(|u| *u == &format!("{exe_url}.sha256")).cloned();
+    Some(Release { version, exe_url, sha_url })
+}
+
+/// Whether version `a` is newer than `b` ("0.5.6" vs "0.5.5", "0.4.5.6"…).
+pub fn newer(a: &str, b: &str) -> bool {
+    let parts = |v: &str| -> Vec<u32> { v.split(['.', '+', '-']).map(|p| p.parse().unwrap_or(0)).collect() };
+    let (pa, pb) = (parts(a), parts(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (pa.get(i).copied().unwrap_or(0), pb.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+/// Downloads and stages the available update. Glint restarts into it a few
+/// seconds later; `msg` goes to `hwnd` if it fails.
+pub fn install(hwnd: HWND, msg: u32) {
+    let State::Available(release) = state() else { return };
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    set(State::Downloading(release.version.clone()));
+    let target = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let outcome = stage(&release);
+        if let Err(e) = &outcome {
+            util::log(&format!("update: {e}"));
+            set(State::Failed(e.clone()));
+        }
+        BUSY.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(outcome.is_ok() as usize), LPARAM(0));
+        }
+    });
+}
+
+fn stage(r: &Release) -> Result<(), String> {
+    let exe = net::get(&r.exe_url, 64 << 20).ok_or("Couldn't download the update")?;
+    if exe.len() < 100_000 || &exe[..2] != b"MZ" {
+        return Err("The download wasn't a program".into());
+    }
+    if let Some(url) = &r.sha_url {
+        let expected = net::get_text(url).ok_or("Couldn't download the checksum")?;
+        let expected = expected.split_whitespace().next().unwrap_or("").to_lowercase();
+        let actual = net::sha256_hex(&exe).ok_or("Couldn't check the download")?;
+        if expected != actual {
+            return Err("The download didn't match its checksum".into());
+        }
+    }
+    let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).ok_or("No folder")?;
+    let part = dir.join("Glint.new.exe.part");
+    std::fs::write(&part, &exe).map_err(|e| format!("Couldn't save the update: {e}"))?;
+    // The self-update waits until the file is a couple of seconds old.
+    std::fs::rename(&part, dir.join("Glint.new.exe")).map_err(|e| format!("Couldn't save the update: {e}"))?;
+    util::log(&format!("update: {} downloaded, restarting into it", r.version));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer;
+
+    #[test]
+    fn versions() {
+        assert!(newer("0.5.6", "0.5.5"));
+        assert!(newer("0.6.0", "0.5.10"));
+        assert!(newer("0.5.5", "0.4.5.6"));
+        assert!(!newer("0.5.5", "0.5.5"));
+        assert!(!newer("0.4.5.6", "0.5.0"));
+        assert!(newer("0.4.5.6", "0.4.5"));
+    }
+}

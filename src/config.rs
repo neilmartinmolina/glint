@@ -55,6 +55,8 @@ pub struct Config {
     pub minimize_on_start: bool,
     /// Close other widget apps when Glint starts, and which ones.
     pub close_widget_apps: bool,
+    /// Look for new releases on GitHub every morning and evening.
+    pub check_updates: bool,
     pub close_on_start: Vec<String>,
     /// Desktop widgets: all on/off, then each one.
     pub widgets: bool,
@@ -114,6 +116,8 @@ dock_media = true
 minimize_on_start = true
 # Close other widget apps when Glint starts (Glint has its own widgets).
 close_widget_apps = true
+# Look for a new Glint on GitHub every morning and evening.
+check_updates = true
 close_on_start = Widgets.exe | WidgetService.exe | WidgetBoard.exe | Rainmeter.exe
 
 # Widgets on the desktop. Drag them to move them.
@@ -230,6 +234,7 @@ pub fn parse(text: &str) -> Config {
             "dock_autohide" => boolean(&value).map(|v| c.dock_autohide = v).is_some(),
             "minimize_on_start" => boolean(&value).map(|v| c.minimize_on_start = v).is_some(),
             "close_widget_apps" => boolean(&value).map(|v| c.close_widget_apps = v).is_some(),
+            "check_updates" => boolean(&value).map(|v| c.check_updates = v).is_some(),
             "close_on_start" => {
                 c.close_on_start = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
                 true
@@ -325,6 +330,7 @@ fn parse_defaults() -> Config {
         dock_media: true,
         minimize_on_start: true,
         close_widget_apps: true,
+        check_updates: true,
         close_on_start: ["Widgets.exe", "WidgetService.exe", "WidgetBoard.exe", "Rainmeter.exe"].map(String::from).to_vec(),
         widgets: true,
         widget_clock: true,

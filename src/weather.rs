@@ -8,9 +8,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::{text, util};
@@ -179,60 +177,7 @@ fn forecast(lat: f64, lon: f64, fahrenheit: bool) -> Option<Weather> {
     Some(Weather { place: String::new(), temp, code, days })
 }
 
-/// A small HTTPS GET with Windows' own HTTP stack. Returns the body.
+/// GETs https://host/path through Glint's downloader.
 fn get(host: &str, path: &str) -> Option<String> {
-    unsafe {
-        let session = WinHttpOpen(
-            &HSTRING::from("Glint"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return None;
-        }
-        let _ = WinHttpSetTimeouts(session, 5000, 5000, 8000, 8000);
-        let connect = WinHttpConnect(session, &HSTRING::from(host), INTERNET_DEFAULT_HTTPS_PORT, 0);
-        let mut out = None;
-        if !connect.is_null() {
-            let request = WinHttpOpenRequest(
-                connect,
-                &HSTRING::from("GET"),
-                &HSTRING::from(path),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            );
-            if !request.is_null() {
-                if WinHttpSendRequest(request, None, None, 0, 0, 0).is_ok() && WinHttpReceiveResponse(request, std::ptr::null_mut()).is_ok() {
-                    let mut body = Vec::new();
-                    loop {
-                        let mut avail = 0u32;
-                        if WinHttpQueryDataAvailable(request, &mut avail).is_err() || avail == 0 {
-                            break;
-                        }
-                        let mut chunk = vec![0u8; avail as usize];
-                        let mut read = 0u32;
-                        if WinHttpReadData(request, chunk.as_mut_ptr().cast(), avail, &mut read).is_err() {
-                            break;
-                        }
-                        body.extend_from_slice(&chunk[..read as usize]);
-                        if body.len() > 1 << 20 {
-                            break;
-                        }
-                    }
-                    out = Some(String::from_utf8_lossy(&body).into_owned());
-                }
-                let _ = WinHttpCloseHandle(request);
-            }
-            let _ = WinHttpCloseHandle(connect);
-        }
-        let _ = WinHttpCloseHandle(session);
-        if out.is_none() {
-            util::log(&format!("weather: couldn't reach {host}"));
-        }
-        out
-    }
+    crate::net::get_text(&format!("https://{host}{path}"))
 }

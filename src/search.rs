@@ -714,7 +714,7 @@ unsafe fn text(dc: HDC, s: &str, mut r: RECT, font: HFONT, color: COLORREF, flag
     SelectObject(dc, font.into());
     SetTextColor(dc, color);
     let mut w: Vec<u16> = s.encode_utf16().collect();
-    DrawTextW(dc, &mut w, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    crate::util::draw_text(dc, &mut w, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
 unsafe fn paint(hwnd: HWND) {

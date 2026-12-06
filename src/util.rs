@@ -68,7 +68,9 @@ pub fn init_log() {
     if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
         let _ = std::fs::remove_file(&path);
     }
-    log(&format!("Glint {} starting", version()));
+    if !std::env::args().any(|a| a == "--guard") {
+        log(&format!("Glint {} starting", version()));
+    }
 }
 
 pub fn log(msg: &str) {
@@ -220,7 +222,9 @@ pub fn force_foreground(hwnd: HWND) {
         let fg = GetForegroundWindow();
         let fg_thread = GetWindowThreadProcessId(fg, None);
         let me = GetCurrentThreadId();
-        if fg_thread != 0 && fg_thread != me {
+        // Tying input to a frozen app's thread can freeze Glint too.
+        let frozen = !fg.is_invalid() && windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(fg).as_bool();
+        if fg_thread != 0 && fg_thread != me && !frozen {
             let _ = AttachThreadInput(fg_thread, me, true);
             let _ = SetForegroundWindow(hwnd);
             let _ = BringWindowToTop(hwnd);
@@ -230,4 +234,23 @@ pub fn force_foreground(hwnd: HWND) {
             let _ = BringWindowToTop(hwnd);
         }
     }
+}
+
+/// DrawTextW that's safe with empty text: Windows may read the text even
+/// when told it's zero long, and empty text in Rust has no real address.
+pub unsafe fn draw_text(
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    w: &mut [u16],
+    r: &mut windows::Win32::Foundation::RECT,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) -> i32 {
+    use windows::Win32::Graphics::Gdi::{DrawTextW, DT_CALCRECT};
+    if w.is_empty() {
+        if flags.0 & DT_CALCRECT.0 != 0 {
+            r.right = r.left;
+            r.bottom = r.top;
+        }
+        return 0;
+    }
+    DrawTextW(dc, w, r, flags)
 }

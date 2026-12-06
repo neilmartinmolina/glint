@@ -1,3 +1,5 @@
 /target
 # Builds go in GitHub Releases, not the repo.
 *.exe
+# Old builds set aside; safe to delete.
+/_to_delete/

@@ -32,8 +32,11 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
-    "The dock stays up for maximized windows, like Dungaw and Pane, and they stop just above it instead of going underneath.",
-    "It slides away only for full-screen apps: games, and videos or browsers in full screen (F11).",
+    "Glint Setup: install Glint for your account with Start menu and desktop shortcuts, and remove it from Windows' Installed apps.",
+    "Updates: Glint checks GitHub every morning and evening and offers new versions; one click downloads, verifies and installs it.",
+    "Settings \u{203A} Updates shows what you have, when it last checked, and has Check now.",
+    "Right-clicking an app in the dock's ^ popup keeps the popup open while that app's menu is up.",
+    "If Glint ever crashes or stops responding, the Windows taskbar now comes back on its own.",
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
@@ -45,7 +48,7 @@ pub enum Mode {
     WhatsNew,
 }
 
-const SECTIONS: &[&str] = &["General", "Dock", "Widgets", "Weather", "Windows", "Apps", "Search", "Shortcuts", "About"];
+const SECTIONS: &[&str] = &["General", "Dock", "Widgets", "Weather", "Windows", "Apps", "Search", "Shortcuts", "Updates", "About"];
 
 #[derive(Clone, Debug)]
 enum Control {
@@ -73,6 +76,8 @@ enum Action {
     Log,
     ResetWidgets,
     GitHub,
+    CheckUpdates,
+    InstallUpdate,
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +232,26 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 Control::Hotkey(hotkey_text(&c.hotkey_taskbar)),
             ),
         ],
+        8 => {
+            use crate::updater::State;
+            let last = crate::updater::last_checked().map(|t| format!(" \u{00B7} last checked {t}")).unwrap_or_default();
+            let (label, desc, button, action) = match crate::updater::state() {
+                State::Available(r) => (format!("Glint {} is available", r.version), format!("You have {}", util::version()), "Update now", Action::InstallUpdate),
+                State::Checking => ("Checking\u{2026}".to_string(), "Looking at Glint's releases on GitHub".to_string(), "Check now", Action::CheckUpdates),
+                State::Downloading(v) => (format!("Downloading Glint {v}\u{2026}"), "Glint restarts with it when it's ready".to_string(), "Check now", Action::CheckUpdates),
+                State::Failed(e) => ("Couldn't update".to_string(), format!("{e}{last}"), "Check now", Action::CheckUpdates),
+                State::UpToDate | State::Idle => (format!("Glint {}", util::version()), format!("Up to date{last}"), "Check now", Action::CheckUpdates),
+            };
+            vec![
+                row(
+                    "check_updates",
+                    "Check for updates",
+                    "Every morning and evening, from Glint's releases on GitHub",
+                    Control::Toggle(c.check_updates),
+                ),
+                Row { key: "", label, desc, control: Control::Button(button), action: Some(action) },
+            ]
+        }
         _ => vec![
             row("", &format!("Glint {}", util::version()), "\u{00A9} 2026 neilmartinmolina \u{00B7} MIT License", Control::Info),
             button("GitHub", "github.com/neilmartinmolina/glint: source, issues and releases", "Open", Action::GitHub),
@@ -393,6 +418,15 @@ pub fn open(mode: Mode) {
     }
 }
 
+/// Repaints the window if it's open (update status changed).
+pub fn repaint() {
+    if let Some(h) = with(|p| p.hwnd) {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
 pub fn is_open() -> bool {
     with(|p| unsafe { IsWindowVisible(p.hwnd).as_bool() }).unwrap_or(false)
 }
@@ -556,7 +590,7 @@ fn text_width(dc: Option<(HDC, HFONT)>, s: &str) -> i32 {
         let old = SelectObject(dc, font.into());
         let mut w: Vec<u16> = s.encode_utf16().collect();
         let mut r = RECT::default();
-        DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        crate::util::draw_text(dc, &mut w, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, old);
         r.right - r.left
     }
@@ -664,6 +698,8 @@ fn do_action(a: Action) {
         Action::Log => {
             util::shell_open(&util::log_path().to_string_lossy());
         }
+        Action::CheckUpdates => crate::updater::check(crate::main_window(), crate::WM_UPDATE_CHECKED),
+        Action::InstallUpdate => crate::updater::install(crate::main_window(), crate::WM_UPDATE_STAGED),
         Action::GitHub => {
             util::shell_open(REPO_URL);
         }
@@ -1139,7 +1175,7 @@ unsafe fn text(dc: HDC, s: &str, mut r: RECT, font: HFONT, color: COLORREF, flag
     SelectObject(dc, font.into());
     SetTextColor(dc, color);
     let mut w: Vec<u16> = s.encode_utf16().collect();
-    DrawTextW(dc, &mut w, &mut r, flags | DT_NOPREFIX);
+    crate::util::draw_text(dc, &mut w, &mut r, flags | DT_NOPREFIX);
 }
 
 /// Wrapped text; returns the height it took.
@@ -1147,7 +1183,7 @@ unsafe fn paragraph(dc: HDC, s: &str, r: RECT, font: HFONT, color: COLORREF) -> 
     SelectObject(dc, font.into());
     let mut w: Vec<u16> = s.encode_utf16().collect();
     let mut m = r;
-    DrawTextW(dc, &mut w, &mut m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    crate::util::draw_text(dc, &mut w, &mut m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
     text(dc, s, r, font, color, DT_WORDBREAK | DT_LEFT);
     m.bottom - m.top
 }

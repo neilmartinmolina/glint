@@ -266,13 +266,17 @@ pub fn icons() -> Vec<TrayIcon> {
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_COPYDATA {
+        // Anything can send this; take nothing on trust.
+        if lp.0 == 0 {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         let cds = &*(lp.0 as *const COPYDATASTRUCT);
         // Pass everything on to Explorer first, and answer what it answers.
         let mut result = 0usize;
         if let Some(explorer) = explorer_tray() {
             let _ = SendMessageTimeoutW(explorer, WM_COPYDATA, wp, lp, SMTO_ABORTIFHUNG, 2000, Some(&mut result));
         }
-        if cds.dwData == 1 && cds.cbData as usize >= std::mem::size_of::<i32>() * 2 + 24 {
+        if cds.dwData == 1 && !cds.lpData.is_null() && cds.cbData as usize >= std::mem::size_of::<i32>() * 2 + 24 {
             let mut data: TrayData = std::mem::zeroed();
             let n = (cds.cbData as usize).min(std::mem::size_of::<TrayData>());
             std::ptr::copy_nonoverlapping(cds.lpData as *const u8, (&mut data as *mut TrayData).cast::<u8>(), n);
@@ -488,8 +492,119 @@ fn popup_hit(hwnd: HWND, x: i32, y: i32) -> Option<PopupHit> {
     icons.iter().position(inside).map(PopupHit::Icon)
 }
 
+// --- Keeping the popup open while an app's tray menu is up ----------------
+
+/// An app was right-clicked in the popup: its menu is coming (or up).
+struct MenuWatch {
+    pid: u32,
+    started: std::time::Instant,
+    /// The app's menu, once it showed, and where it was.
+    seen: Option<RECT>,
+}
+
+thread_local! {
+    static MENU: RefCell<Option<MenuWatch>> = const { RefCell::new(None) };
+}
+
+const TIMER_MENU: usize = 2;
+
+/// The app's own menu window (a classic popup menu or a small popup window
+/// it made itself) on screen, if any.
+fn app_menu(pid: u32) -> Option<RECT> {
+    unsafe {
+        // Classic menus (TrackPopupMenu): class #32768.
+        let mut prev: Option<HWND> = None;
+        while let Ok(h) = FindWindowExW(None, prev, w!("#32768"), None) {
+            prev = Some(h);
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut owner));
+            if owner == pid && IsWindowVisible(h).as_bool() {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(h, &mut r);
+                return Some(r);
+            }
+        }
+        // Menus apps draw themselves (Electron, WPF, Steam…): a captionless
+        // popup window of that app in front.
+        let fg = GetForegroundWindow();
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut owner));
+        if owner == pid && IsWindowVisible(fg).as_bool() {
+            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+            if style & WS_POPUP.0 != 0 && style & WS_CAPTION.0 != WS_CAPTION.0 {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(fg, &mut r);
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                if w > 0 && h > 0 && w < 900 && h < 1200 {
+                    return Some(r);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Polls the app's menu: keeps the popup up while it's open, and decides
+/// what happens when it closes.
+fn menu_tick(popup: HWND) {
+    let Some((pid, started, seen)) = MENU.with(|m| m.borrow().as_ref().map(|w| (w.pid, w.started, w.seen))) else {
+        unsafe {
+            let _ = KillTimer(Some(popup), TIMER_MENU);
+        }
+        return;
+    };
+    if let Some(r) = app_menu(pid) {
+        MENU.with(|m| {
+            if let Some(w) = m.borrow_mut().as_mut() {
+                w.seen = Some(r);
+            }
+        });
+        return;
+    }
+    match seen {
+        // No menu yet: give the app a moment, then assume it opened a
+        // window instead and get out of its way.
+        None => {
+            if started.elapsed() > std::time::Duration::from_millis(1500) {
+                end_menu_watch(popup);
+                hide_popup();
+            }
+        }
+        // The menu closed. Picked an item (the pointer is on where the menu
+        // was): close too, like the taskbar. Clicked back in the popup or
+        // pressed Esc over it: stay.
+        Some(menu) => {
+            end_menu_watch(popup);
+            let mut at = POINT::default();
+            let mut pr = RECT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut at);
+                let _ = GetWindowRect(popup, &mut pr);
+            }
+            let inside = |r: &RECT| at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom;
+            if inside(&pr) && !inside(&menu) {
+                util::force_foreground(popup);
+            } else {
+                hide_popup();
+            }
+        }
+    }
+}
+
+fn end_menu_watch(popup: HWND) {
+    MENU.with(|m| *m.borrow_mut() = None);
+    unsafe {
+        let _ = KillTimer(Some(popup), TIMER_MENU);
+    }
+}
+
+fn menu_watching() -> bool {
+    MENU.with(|m| m.borrow().is_some())
+}
+
 pub fn hide_popup() {
     if let Some(p) = with(|t| t.popup) {
+        end_menu_watch(p);
         unsafe {
             let _ = KillTimer(Some(p), 1);
             let _ = ShowWindow(p, SW_HIDE);
@@ -518,7 +633,8 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     let pos = || ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
         WM_ACTIVATE => {
-            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+            // Losing focus to the app whose menu is opening doesn't count.
+            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !menu_watching() {
                 hide_popup();
             }
             LRESULT(0)
@@ -583,7 +699,17 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         let mut at = POINT::default();
                         let _ = GetCursorPos(&mut at);
                         crate::dock::hide_label_pub();
-                        hide_popup();
+                        if msg == WM_RBUTTONUP {
+                            // Its menu opens over the popup; the popup stays.
+                            let mut pid = 0u32;
+                            GetWindowThreadProcessId(icon.owner, Some(&mut pid));
+                            MENU.with(|m| *m.borrow_mut() = Some(MenuWatch { pid, started: std::time::Instant::now(), seen: None }));
+                            SetTimer(Some(hwnd), TIMER_MENU, 60, None);
+                            with(|t| t.hover = None);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        } else {
+                            hide_popup();
+                        }
                         click(icon, msg == WM_RBUTTONUP, at);
                     }
                 }
@@ -596,6 +722,10 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_MENU => {
+            menu_tick(hwnd);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -644,7 +774,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 SelectObject(mem, f.into());
                 SetTextColor(mem, color);
                 let mut w: Vec<u16> = s.encode_utf16().collect();
-                DrawTextW(mem, &mut w, &mut r, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                crate::util::draw_text(mem, &mut w, &mut r, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
             };
             for (kind, r) in &tiles {
                 let hot = hover == Some(PopupHit::Tile(*kind));

@@ -1,6 +1,6 @@
 [package]
 name = "glint"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 description = "A light launcher that puts Dungaw and Pane first on Windows"
 license = "MIT"
@@ -37,10 +37,14 @@ features = [
     "Win32_System_Com",
     "Win32_System_Environment",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_EnhancedStorage",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_Storage_FileSystem",
     "Win32_System_Com_StructuredStorage",

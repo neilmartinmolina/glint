@@ -15,17 +15,21 @@ mod config;
 mod dock;
 mod flyouts;
 mod gfx;
+mod guard;
 mod icons;
 mod keys;
 mod layout;
 mod media;
+mod net;
 mod panels;
 mod procs;
 mod search;
+mod setup;
 mod status;
 mod sysinfo;
 mod text;
 mod tray;
+mod updater;
 mod wifi;
 mod util;
 mod weather;
@@ -54,6 +58,10 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_SEARCH: u32 = WM_APP + 2;
 const WM_WIN_TAP: u32 = WM_APP + 3;
 const WM_SEARCH_KEY: u32 = WM_APP + 4;
+const WM_UPDATE_CHECKED: u32 = WM_APP + 5;
+const WM_UPDATE_STAGED: u32 = WM_APP + 6;
+/// The tray balloon was clicked.
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 
 const HK_SEARCH: i32 = 1;
 const HK_ARRANGE: i32 = 2;
@@ -62,6 +70,7 @@ const HK_TASKBAR: i32 = 3;
 const TIMER_WAIT: usize = 10;
 const TIMER_SECOND_PASS: usize = 11;
 const TIMER_CONFIG: usize = 12;
+const TIMER_UPDATE: usize = 13;
 
 const MAIN_CLASS: PCWSTR = w!("GlintMain");
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -77,6 +86,7 @@ const CMD_DEFAULT_BROWSER: u32 = 104;
 const CMD_SETTINGS: u32 = 105;
 const CMD_RELOAD: u32 = 106;
 const CMD_QUIT: u32 = 107;
+const CMD_UPDATE: u32 = 108;
 
 /// Waiting for Dungaw and Pane to open their windows before placing them.
 #[derive(Clone, Copy)]
@@ -212,15 +222,62 @@ fn config_stamp() -> Option<SystemTime> {
     std::fs::metadata(config::path()).and_then(|m| m.modified()).ok()
 }
 
+unsafe extern "system" fn on_crash(info: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    let rec = info.as_ref().and_then(|i| i.ExceptionRecord.as_ref());
+    let (code, at) = rec.map(|r| (r.ExceptionCode.0 as u32, r.ExceptionAddress as usize)).unwrap_or((0, 0));
+    // For a memory error: reading (0) or writing (1), and which address.
+    let detail = rec
+        .filter(|r| code == 0xC000_0005 && r.NumberParameters >= 2)
+        .map(|r| format!(" ({} 0x{:X})", if r.ExceptionInformation[0] == 1 { "writing" } else { "reading" }, r.ExceptionInformation[1]))
+        .unwrap_or_default();
+    let rsp = info.as_ref().and_then(|i| i.ContextRecord.as_ref()).map(|c| c.Rsp as usize).unwrap_or(0);
+    let frames = if rsp != 0 { guard::glint_frames(rsp) } else { Vec::new() };
+    let role = if std::env::args().any(|a| a == "--guard") { "guard" } else { "main" };
+    util::log(&format!(
+        "crashed ({role}): exception 0x{code:08X}{detail} in {}, Glint {}; stack: {}",
+        guard::module_of(at),
+        util::version(),
+        if frames.is_empty() { "?".to_string() } else { frames.join(" ") }
+    ));
+    layout::emergency_show_taskbar();
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
 fn main() {
     util::init_log();
     std::panic::set_hook(Box::new(|info| {
         util::log(&format!("crashed: {info}"));
         layout::emergency_show_taskbar();
     }));
+    // Crashes Rust can't catch (another program's bad data, a driver):
+    // write where it happened, and give the taskbar back.
+    unsafe {
+        windows::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(on_crash));
+    }
 
     // After a self-update: wait for the old Glint to finish quitting.
     let args: Vec<String> = std::env::args().collect();
+    // The guard that gives the taskbar back if Glint crashes.
+    if let Some(pid) = args.iter().position(|a| a == "--guard").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) {
+        guard::run(pid);
+        return;
+    }
+    // Glint Setup and uninstalling are this same exe.
+    if args.iter().any(|a| a == "--uninstall") {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        setup::uninstall();
+        return;
+    }
+    if setup::is_setup_run(&args) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        gfx::startup();
+        setup::run();
+        return;
+    }
     let after_update = args.iter().any(|a| a == "--after");
     if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) {
         wait_for_exit(pid);
@@ -313,6 +370,11 @@ fn main() {
         }
         util::log(&format!("dungaw: {:?}, pane: {:?}", config.dungaw, config.pane));
         panels::open_on_start();
+        // Updates: the first look 20 seconds in, then every half hour (it
+        // only goes to GitHub once per morning and once per evening).
+        SetTimer(Some(hwnd), TIMER_UPDATE, 20_000, None);
+        guard::spawn();
+        guard::watch_ui();
         util::trim_memory();
 
         let mut msg = MSG::default();
@@ -668,6 +730,10 @@ fn tray_menu(hwnd: HWND) {
             let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, flags, id as usize, &HSTRING::from(label));
         };
+        if let updater::State::Available(r) = updater::state() {
+            add(CMD_UPDATE, format!("Update to Glint {}", r.version), false);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
         add(CMD_SEARCH, format!("Search{}", hk(&c.hotkey_search)), false);
         add(CMD_ARRANGE, format!("Arrange Pane and Dungaw{}", hk(&c.hotkey_arrange)), false);
         add(
@@ -691,6 +757,7 @@ fn tray_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
 
         match cmd.0 as u32 {
+            CMD_UPDATE => updater::install(hwnd, WM_UPDATE_STAGED),
             CMD_SEARCH => search::show(),
             CMD_ARRANGE => arrange_command(),
             CMD_TASKBAR => toggle_takeover(),
@@ -785,6 +852,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
+                NIN_BALLOONUSERCLICK => updater::install(hwnd, WM_UPDATE_STAGED),
                 _ => {}
             }
             LRESULT(0)
@@ -795,6 +863,30 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_WIN_TAP => {
             dock::toggle_start();
+            LRESULT(0)
+        }
+        WM_UPDATE_CHECKED => {
+            if let updater::State::Available(r) = updater::state() {
+                // Say so once per new version.
+                if util::reg_get_string(r"Software\Glint", "UpdateNotified").as_deref() != Some(r.version.as_str()) {
+                    util::reg_set_string(r"Software\Glint", "UpdateNotified", &r.version);
+                    notify(
+                        &format!("Glint {} is available", r.version),
+                        "Click here to update, or use the tray menu or Settings \u{203A} Updates.",
+                        false,
+                    );
+                }
+            }
+            panels::repaint();
+            LRESULT(0)
+        }
+        WM_UPDATE_STAGED => {
+            if wp.0 == 1 {
+                notify("Updating Glint", "Glint restarts with the new version in a few seconds.", false);
+            } else if let updater::State::Failed(e) = updater::state() {
+                notify("Glint couldn't update", &e, true);
+            }
+            panels::repaint();
             LRESULT(0)
         }
         WM_SEARCH_KEY => {
@@ -823,7 +915,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER => {
             match wp.0 {
                 TIMER_WAIT => wait_tick(),
+                TIMER_UPDATE => {
+                    SetTimer(Some(hwnd), TIMER_UPDATE, 30 * 60 * 1000, None);
+                    if cfg().check_updates {
+                        updater::maybe_check(hwnd, WM_UPDATE_CHECKED);
+                    }
+                }
                 TIMER_CONFIG => {
+                    guard::beat();
                     if try_update() {
                         let _ = DestroyWindow(hwnd);
                         return LRESULT(0);
