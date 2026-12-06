@@ -8,7 +8,7 @@ One ~500 KB exe, native Win32 (no web view), a few MB of memory.
 
 > Working name. "Glint" may clash with Microsoft's Viva Glint; check before a public release.
 
-## What it does (v0.5.3)
+## What it does (v0.5.5)
 
 - **The dock:** a centered bar at the bottom, Mac style:
   - **Windows logo:** Glint's start menu (the search box, opening upward). Right-click for
@@ -28,10 +28,9 @@ One ~500 KB exe, native Win32 (no web view), a few MB of memory.
     and the output device, battery details. Scroll on ^ to change the volume.
   - **Clock:** opens a calendar with the time (scroll or use the arrows to change month; click the
     month to jump back to today).
-  - **Gets out of the way:** when the app in front is maximized, the dock slides down off the
-    screen and the app gets the full height; it slides back up when you switch to a window that
-    isn't maximized. Push the mouse to the bottom edge to bring it up anyway. It also stays out
-    of full-screen games and videos.
+  - **Gets out of the way:** maximized windows stop just above the dock; it slides down out of
+    sight only for full-screen apps (games, full-screen video, F11 browsers) and back up when you
+    leave them.
 - **Desktop widgets:** clock & calendar (the time, the date and the week ahead), weather (now and
   four days, from Open-Meteo, for the city set in Settings › Weather), system (CPU, memory, disk,
   network) and now playing (cover and controls). They sit on the wallpaper behind every window;

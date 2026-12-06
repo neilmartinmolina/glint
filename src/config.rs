@@ -104,8 +104,8 @@ pinned = dungaw | pane
 # What a tap of the Windows key opens while Glint's dock is on: glint (its
 # start menu) or windows (Windows' Start). Win+E, Win+L etc. always work.
 windows_key = glint
-# The dock: small, medium or large; slide away for maximized apps; show
-# what's playing.
+# The dock: small, medium or large; slide away for full-screen apps (games,
+# full-screen video; maximized windows keep it); show what's playing.
 dock_size = medium
 dock_autohide = true
 dock_media = true

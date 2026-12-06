@@ -330,15 +330,12 @@ fn start_anchor() -> Option<(i32, i32)> {
     })
 }
 
-/// Notices the app in front being maximized or restored. A cheap check a
-/// few times a second; watching every window move system-wide instead
-/// floods Glint with events (each mouse move is one).
+/// Notices the app in front going full screen or back (a game starting,
+/// F11 in a browser). A cheap check a few times a second; watching every
+/// window move system-wide instead floods Glint with events.
 fn check_front_zoom(hwnd: HWND) {
-    let zoomed = unsafe {
-        let fg = GetForegroundWindow();
-        !fg.is_invalid() && IsZoomed(fg).as_bool()
-    };
-    if FRONT_ZOOMED.with(|z| z.replace(zoomed)) != zoomed {
+    let full = front_state(unsafe { GetForegroundWindow() }).0;
+    if FRONT_ZOOMED.with(|z| z.replace(full)) != full {
         refresh();
     }
     let _ = hwnd;
@@ -531,11 +528,12 @@ pub fn refresh() {
 
     let scale = layout::primary_scale() * cfg.dock_size;
     let fg = unsafe { GetForegroundWindow() };
-    let (fullscreen, mut maximized) = front_state(fg);
+    let (mut fullscreen, maximized) = front_state(fg);
+    // "Hide for full-screen apps" off: the dock stays even over games.
     if !cfg.dock_autohide {
-        maximized = false;
+        fullscreen = false;
     }
-    FRONT_ZOOMED.with(|z| z.set(maximized));
+    FRONT_ZOOMED.with(|z| z.set(fullscreen));
 
     // Fonts and icons depend on the screen scale.
     let missing: Vec<String> = with(|d| {
@@ -624,8 +622,9 @@ fn update_media(repaint: bool) {
     }
 }
 
-/// Whether the app in front is full screen (a game, a video) or maximized
-/// on the main screen.
+/// Whether the app in front is full screen (a game, a full-screen video) on
+/// the main screen. The second value (maximized) is no longer used to hide
+/// the dock: maximized browsers and file managers keep it.
 fn front_state(fg: HWND) -> (bool, bool) {
     unsafe {
         if fg.is_invalid() {
@@ -640,9 +639,8 @@ fn front_state(fg: HWND) -> (bool, bool) {
         if MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != primary {
             return (false, false);
         }
-        if IsZoomed(fg).as_bool() {
-            return (false, true);
-        }
+        // Maximized windows stop above the dock (the work area keeps its
+        // room), so only a window covering the whole screen counts.
         (layout::is_fullscreen(fg), false)
     }
 }

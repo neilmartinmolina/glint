@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.5
+- The dock stays up for maximized windows (browsers, file managers), which now stop just above it.
+- It slides away only for full-screen apps: games, and full-screen video or F11 browsers.
+
 ## 0.5.3
 - Ownership and licensing: MIT LICENSE, author and repository in Cargo.toml, copyright headers in
   every source file, name/version/copyright in Glint.exe's Windows file details, and a GitHub

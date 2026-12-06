@@ -32,8 +32,8 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
-    "Glint has a home: github.com/neilmartinmolina/glint (Settings \u{203A} About \u{203A} GitHub).",
-    "Glint.exe now carries its name, version and copyright in Windows' file details.",
+    "The dock stays up for maximized windows, like Dungaw and Pane, and they stop just above it instead of going underneath.",
+    "It slides away only for full-screen apps: games, and videos or browsers in full screen (F11).",
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
@@ -149,8 +149,8 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             ),
             row(
                 "dock_autohide",
-                "Hide for maximized apps",
-                "Slides away while the app in front is maximized; push the mouse to the bottom edge to bring it up",
+                "Hide for full-screen apps",
+                "Slides away for games and full-screen video; maximized windows keep it",
                 Control::Toggle(c.dock_autohide),
             ),
             row("dock_media", "Show what's playing", "Cover, song and controls on the right of the dock", Control::Toggle(c.dock_media)),
@@ -256,7 +256,7 @@ fn welcome_page(page: usize, c: &Config) -> (&'static str, Vec<&'static str>, Ve
                 "The Windows logo, or a tap of the Windows key, opens the start menu: search for anything.",
                 "Click an app to bring it forward, click again to minimize. Right-click to keep it in the dock. Drag icons to rearrange them.",
                 "On the right: what's playing; ^ with Wi-Fi, sound, battery and your tray icons; and the clock, which opens a calendar.",
-                "When an app is maximized the dock slides away. Push the mouse to the bottom edge to bring it back.",
+                "The dock stays put for maximized windows and slides away only for full-screen games and videos.",
             ],
             vec![],
         ),

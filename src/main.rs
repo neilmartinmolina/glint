@@ -202,16 +202,10 @@ fn dock_reserve() -> i32 {
     }
 }
 
-/// Room kept free for the dock in the screen's work area: none when the
-/// dock slides away for maximized apps (they get the full height), else
-/// the dock's height so maximized apps stop above it.
+/// Room kept free for the dock in the screen's work area, so maximized
+/// apps stop just above it (the dock only slides away for full screen).
 fn work_area_reserve() -> i32 {
-    let c = cfg();
-    if c.dock_autohide {
-        0
-    } else {
-        dock::reserve(c.dock_size)
-    }
+    dock::reserve(cfg().dock_size)
 }
 
 fn config_stamp() -> Option<SystemTime> {
