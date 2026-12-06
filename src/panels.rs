@@ -32,9 +32,8 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
-    "Only one Glint runs at a time, and the newest version always wins.",
-    "If a new version crashes, Glint goes back to the version before it by itself; Settings \u{203A} About lets you try the new one again.",
-    "Releases are now just Glint-Setup.exe, which installs or updates Glint.",
+    "Task Manager now lists Glint under Apps, with its name and icon. Ending it there quits Glint cleanly.",
+    "Only one Glint runs at a time, the newest wins, and a crashing new version falls back to the one before.",
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));

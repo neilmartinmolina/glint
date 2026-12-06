@@ -20,7 +20,7 @@ Only one Glint runs at a time, and the newest wins. Updating keeps the version b
 fallback: if a new version crashes while starting (or twice in ten minutes), Glint goes back to it
 until a newer one arrives or you choose Try again in Settings › About.
 
-## What it does (v0.5.8)
+## What it does (v0.5.9)
 
 - **The dock:** a centered bar at the bottom, Mac style:
   - **Windows logo:** Glint's start menu (the search box, opening upward). Right-click for

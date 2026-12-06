@@ -24,6 +24,7 @@ mod media;
 mod net;
 mod panels;
 mod preview;
+mod presence;
 mod procs;
 mod recents;
 mod search;
@@ -371,6 +372,7 @@ fn main() {
             }
         };
         MAIN.with(|m| m.set(hwnd));
+        presence::create(hwnd);
         TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
 
         let icon = LoadIconMetric(Some(hinst), PCWSTR(1 as _), LIM_SMALL)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.9
+
+- Task Manager lists Glint under Apps (with its name and icon), not Background processes:
+  Glint now has a regular, invisible app window. Ending it there quits Glint properly.
+
 ## 0.5.8
 
 - One Glint at a time, and the newest wins: starting a newer version takes over from an older one
