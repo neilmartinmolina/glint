@@ -27,7 +27,7 @@ use crate::config::Config;
 use crate::icons::{self, Icon};
 use crate::media::{self, Command, Now};
 use crate::search::{Act, ACCENT, BG, DIM, LINE, ROW_SEL, TEXT};
-use crate::status::{self, Status};
+use crate::status::{self, Net, Status};
 use crate::flyouts::{self, Kind};
 use crate::{layout, tray, util};
 
@@ -69,6 +69,9 @@ const SEP_W: f32 = 17.0;
 const MEDIA_W: f32 = 250.0;
 const BUTTON: f32 = 28.0;
 const STATUS_BTN: f32 = 28.0;
+/// Each icon in the status pill, and the pill's padding on each side.
+const PILL_ICON: f32 = 24.0;
+const PILL_PAD: f32 = 6.0;
 const CLOCK_W: f32 = 132.0;
 
 /// How a dock app is opened when it has no window.
@@ -102,6 +105,8 @@ enum Spot {
     Play,
     Next,
     Tray,
+    /// Wi-Fi, sound and battery: opens quick settings.
+    Status,
     Clock,
 }
 
@@ -117,6 +122,7 @@ struct Geometry {
     play: Option<RECT>,
     next: Option<RECT>,
     tray: RECT,
+    status: Option<RECT>,
     clock: RECT,
 }
 
@@ -384,7 +390,17 @@ pub fn popups_changed() {
 
 /// Whether the ^ stands for something open (its popup or one of its panels).
 fn tray_open() -> bool {
-    tray::popup_visible() || matches!(flyouts::visible_kind(), Some(Kind::Network | Kind::Sound | Kind::Battery))
+    tray::popup_visible()
+        || (!flyouts::is_quick_page() && matches!(flyouts::visible_kind(), Some(Kind::Network | Kind::Sound | Kind::Battery)))
+}
+
+/// Whether quick settings (or one of its pages) is open over the pill.
+fn pill_open() -> bool {
+    crate::quick::visible() || flyouts::is_quick_page()
+}
+
+fn popups_visible() -> bool {
+    crate::search::is_visible() || tray::popup_visible() || flyouts::visible() || crate::quick::visible()
 }
 
 /// Starts turning the ^ toward where it should point.
@@ -841,7 +857,7 @@ fn positions(width: i32, scale: f32) -> (i32, i32, i32, i32) {
 
 /// Sizes the dock to its contents, centers it, and slides it in or out.
 fn place(hwnd: HWND) {
-    let popups_open = crate::search::is_visible() || tray::popup_visible() || flyouts::visible();
+    let popups_open = popups_visible();
     let Some((width, scale, want, anim)) = with(|d| {
         let want = d.enabled && !d.hidden_for_fullscreen && (!d.autohidden || d.peek || popups_open);
         (geometry(d).width, d.scale, want, d.anim)
@@ -913,7 +929,7 @@ fn peek_tick(hwnd: HWND) {
         let slack = (24.0 * scale) as i32;
         let want = if peek {
             let near = pt.x >= x - slack && pt.x <= x + width + slack && pt.y >= shown - slack && pt.y <= m.bottom;
-            near || crate::search::is_visible() || tray::popup_visible() || flyouts::visible()
+            near || popups_visible()
         } else {
             pt.y >= m.bottom - 2 && pt.x >= m.left && pt.x < m.right
         };
@@ -969,8 +985,17 @@ fn geometry(d: &Dock) -> Geometry {
         *x += w;
         r
     };
-    // ^ holds Wi-Fi, sound, battery and the apps' tray icons.
+    // ^ holds the apps' tray icons (and Wi-Fi, sound and battery when the
+    // pill is off).
     g.tray = square(&mut x, btn);
+    if d.config.as_ref().is_none_or(|c| c.status_pill) {
+        g.seps.push(x + px(SEP_W) / 2);
+        x += px(SEP_W);
+        let n = if d.status.battery.is_some() { 3.0 } else { 2.0 };
+        g.status = Some(square(&mut x, px(2.0 * PILL_PAD + n * PILL_ICON)));
+        g.seps.push(x + px(SEP_W) / 2);
+        x += px(SEP_W);
+    }
     g.clock = square(&mut x, px(CLOCK_W));
     g.width = x + px(PAD_X);
     g
@@ -992,6 +1017,7 @@ fn spot_at(d: &Dock, x: i32, y: i32) -> Option<Spot> {
         (g.play, Spot::Play),
         (g.next, Spot::Next),
         (Some(g.tray), Spot::Tray),
+        (g.status, Spot::Status),
         (Some(g.clock), Spot::Clock),
     ] {
         if r.as_ref().is_some_and(inside) {
@@ -1043,11 +1069,37 @@ fn click(spot: Spot) {
                 return;
             };
             crate::search::hide();
+            crate::quick::hide();
             if flyouts::visible() {
                 // A Wi-Fi/sound/battery panel is open over ^: close it.
                 flyouts::hide();
             } else {
                 tray::toggle_popup(anchor, scale);
+            }
+            repaint();
+        }
+        Spot::Status => {
+            // Quick settings' right edge lines up with the pill's.
+            let Some(anchor) = with(|d| {
+                let g = geometry(d);
+                let mut r = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(d.hwnd, &mut r);
+                }
+                g.status.map(|p| (r.left + p.right, r.top - (MARGIN * d.scale) as i32))
+            })
+            .flatten() else {
+                return;
+            };
+            crate::search::hide();
+            tray::hide_popup();
+            if flyouts::is_quick_page() {
+                flyouts::hide();
+            } else {
+                if flyouts::visible() {
+                    flyouts::hide();
+                }
+                crate::quick::toggle(anchor);
             }
             repaint();
         }
@@ -1064,6 +1116,7 @@ fn click(spot: Spot) {
             };
             crate::search::hide();
             tray::hide_popup();
+            crate::quick::hide();
             flyouts::toggle(Kind::Calendar, anchor);
             repaint();
         }
@@ -1077,9 +1130,17 @@ pub fn status_snapshot() -> Status {
 
 /// Volume changed from a panel: read it again and repaint.
 pub fn status_changed() {
+    let width = with(|d| geometry(d).width);
     update_status();
+    // A battery coming or going changes the pill's width.
+    if with(|d| geometry(d).width) != width {
+        if let Some(h) = with(|d| d.hwnd) {
+            place(h);
+        }
+    }
     repaint();
     tray::repaint_popup(true);
+    crate::quick::status_changed();
 }
 
 /// Re-reads the open windows shortly (a preview closed one).
@@ -1363,7 +1424,27 @@ fn hover_text(d: &Dock, spot: Spot) -> String {
         Spot::Prev => "Previous".into(),
         Spot::Play => if d.now.as_ref().is_some_and(|n| n.playing) { "Pause".into() } else { "Play".into() },
         Spot::Next => "Next".into(),
+        Spot::Tray if d.config.as_ref().is_none_or(|c| c.status_pill) => "Show hidden icons".into(),
         Spot::Tray => "Wi-Fi, sound, battery and tray icons \u{2014} scroll for volume".into(),
+        Spot::Status => {
+            let st = &d.status;
+            let net = match (st.net, &st.ssid) {
+                (Net::WiFi, Some(name)) => format!("Wi-Fi: {name}"),
+                (Net::WiFi, None) => "Wi-Fi".into(),
+                (Net::Wired, _) => "Wired".into(),
+                (Net::Offline, _) => "Not connected".into(),
+            };
+            let vol = match st.volume {
+                Some(_) if st.muted => "Muted".to_string(),
+                Some(v) => format!("Volume {}%", (v * 100.0).round() as i32),
+                None => "No sound output".into(),
+            };
+            match st.battery {
+                Some((p, true)) => format!("{net} \u{00B7} {vol} \u{00B7} Battery {p}%, plugged in"),
+                Some((p, false)) => format!("{net} \u{00B7} {vol} \u{00B7} Battery {p}%"),
+                None => format!("{net} \u{00B7} {vol}"),
+            }
+        }
         Spot::Clock => status::long_date(),
     }
 }
@@ -1386,6 +1467,7 @@ fn show_label(spot: Spot) {
             Spot::Play => g.play.unwrap_or_default(),
             Spot::Next => g.next.unwrap_or_default(),
             Spot::Tray => g.tray,
+            Spot::Status => g.status.unwrap_or_default(),
             Spot::Clock => g.clock,
         };
         let mut wr = RECT::default();
@@ -1610,7 +1692,9 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // Scroll on the volume icon changes the volume.
             let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);
-            if with(|d| spot_at(d, pt.x, pt.y)).flatten() == Some(Spot::Tray) {
+            let spot = with(|d| spot_at(d, pt.x, pt.y)).flatten();
+            let pill = with(|d| d.config.as_ref().is_none_or(|c| c.status_pill)).unwrap_or(true);
+            if spot == Some(Spot::Status) || (spot == Some(Spot::Tray) && !pill) {
                 let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 status::change_volume(notches * 0.02);
                 update_status();
@@ -1619,7 +1703,8 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let _ = GetWindowRect(hwnd, &mut wr);
                 let cx = with(|d| {
                     let g = geometry(d);
-                    (g.tray.left + g.tray.right) / 2
+                    let r = if spot == Some(Spot::Status) { g.status.unwrap_or(g.tray) } else { g.tray };
+                    (r.left + r.right) / 2
                 })
                 .unwrap_or(0);
                 show_label_text(&format!("Volume {}%", (v * 100.0).round() as i32), wr.left + cx, wr.top);
@@ -1888,6 +1973,33 @@ unsafe fn paint(hwnd: HWND) {
             hover_bg(g.tray);
         }
         draw_chevron(mem, g.tray, d.chevron, d.scale, if hot { ACCENT } else { TEXT });
+        if let Some(pill) = g.status {
+            let open = pill_open();
+            if d.hover == Some(Spot::Status) || open {
+                hover_bg(pill);
+            }
+            let color = if open { ACCENT } else { TEXT };
+            let st = &d.status;
+            let slot = |i: i32| {
+                let left = pill.left + px(PILL_PAD) + i * px(PILL_ICON);
+                RECT { left, top: pill.top, right: left + px(PILL_ICON), bottom: pill.bottom }
+            };
+            match st.net {
+                Net::WiFi => {
+                    let level = icons::wifi_level(st.signal.unwrap_or(100));
+                    text(mem, glyphs::WIFI_HIGH, slot(0), f.icon, LINE, DT_CENTER);
+                    text(mem, status::wifi_glyph(level), slot(0), f.icon, color, DT_CENTER);
+                }
+                Net::Wired => text(mem, glyphs::NETWORK, slot(0), f.icon, color, DT_CENTER),
+                Net::Offline => text(mem, glyphs::WIFI_SLASH, slot(0), f.icon, DIM, DT_CENTER),
+            }
+            text(mem, status::volume_glyph(st.volume, st.muted), slot(1), f.icon, color, DT_CENTER);
+            if let Some((pct, plugged)) = st.battery {
+                let low = !plugged && pct <= 15;
+                let c = if low { COLORREF(80 | (90 << 8) | (230 << 16)) } else { color };
+                text(mem, status::battery_glyph(pct, plugged), slot(2), f.icon, c, DT_CENTER);
+            }
+        }
         let calendar_open = flyouts::visible_kind() == Some(Kind::Calendar);
         if d.hover == Some(Spot::Clock) || calendar_open {
             hover_bg(g.clock);

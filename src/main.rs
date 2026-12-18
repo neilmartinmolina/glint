@@ -11,6 +11,7 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod brightness;
 mod config;
 mod dock;
 mod flyouts;
@@ -27,6 +28,8 @@ mod panels;
 mod preview;
 mod presence;
 mod procs;
+mod radios;
+mod quick;
 mod prompt;
 mod recents;
 mod search;
@@ -424,6 +427,7 @@ fn main() {
         dock::create(hinst);
         tray::create(hinst);
         flyouts::create(hinst);
+        quick::create(hinst);
         widgets::create(hinst);
         panels::register(hinst);
         let hooked = keys::install(hwnd, WM_WIN_TAP, WM_SEARCH_KEY);

@@ -122,6 +122,10 @@ enum PopupHit {
 
 /// The system tiles shown: Wi-Fi (network), sound, and battery if any.
 fn tiles() -> Vec<Kind> {
+    // With the status pill on, Wi-Fi, sound and battery live there.
+    if crate::cfg().status_pill {
+        return Vec::new();
+    }
     let mut t = vec![Kind::Network, Kind::Sound];
     if crate::status::battery_info().is_some() {
         t.push(Kind::Battery);
@@ -448,8 +452,13 @@ pub fn toggle_popup(anchor: (i32, i32), _dock_scale: f32) {
     let n = icons().len();
     let rows = n.div_ceil(COLS);
     let w = ((2.0 * PAD + COLS as f32 * CELL) * scale).round() as i32;
-    let icons_h = if n > 0 { TILE_GAP + 1.0 + TILE_GAP + rows as f32 * CELL } else { 0.0 };
-    let h = ((2.0 * PAD + TILE_H + icons_h) * scale).round() as i32;
+    let h = if tiles().is_empty() {
+        // Icons only; one empty row says there are none.
+        ((2.0 * PAD + rows.max(1) as f32 * CELL) * scale).round() as i32
+    } else {
+        let icons_h = if n > 0 { TILE_GAP + 1.0 + TILE_GAP + rows as f32 * CELL } else { 0.0 };
+        ((2.0 * PAD + TILE_H + icons_h) * scale).round() as i32
+    };
     unsafe {
         let _ = SetWindowPos(popup, Some(HWND_TOPMOST), anchor.0 - w / 2, anchor.1 - h, w, h, SWP_SHOWWINDOW);
         util::force_foreground(popup);
@@ -473,7 +482,7 @@ fn popup_rects(scale: f32, width: i32) -> (Vec<(Kind, RECT)>, Vec<RECT>) {
     let pad = px(PAD);
     let kinds = tiles();
     let gap = px(TILE_GAP);
-    let tile_w = (width - 2 * pad - gap * (kinds.len() as i32 - 1)) / kinds.len() as i32;
+    let tile_w = (width - 2 * pad - gap * (kinds.len() as i32 - 1)) / (kinds.len() as i32).max(1);
     let tiles = kinds
         .iter()
         .enumerate()
@@ -482,7 +491,8 @@ fn popup_rects(scale: f32, width: i32) -> (Vec<(Kind, RECT)>, Vec<RECT>) {
             (*k, RECT { left, top: pad, right: left + tile_w, bottom: pad + px(TILE_H) })
         })
         .collect();
-    let top = pad + px(TILE_H) + gap + 1 + gap;
+    // Without tiles (the status pill has them) the icons start at the top.
+    let top = if kinds.is_empty() { pad } else { pad + px(TILE_H) + gap + 1 + gap };
     let cell = px(CELL);
     let icons = (0..icons().len())
         .map(|i| {
@@ -837,9 +847,12 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             let list = icons();
-            if !list.is_empty() {
+            if !list.is_empty() && !tiles.is_empty() {
                 let y = tiles.first().map(|(_, r)| r.bottom).unwrap_or(0) + px(TILE_GAP);
                 solid(mem, RECT { left: px(PAD), top: y, right: rc.right - px(PAD), bottom: y + 1 }, LINE);
+            }
+            if list.is_empty() && tiles.is_empty() {
+                draw("No app icons", RECT { left: 0, top: 0, right: rc.right, bottom: rc.bottom }, label_font, DIM);
             }
             for (i, (icon, r)) in list.iter().zip(&rects).enumerate() {
                 if hover == Some(PopupHit::Icon(i)) {

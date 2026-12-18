@@ -82,6 +82,9 @@ struct Fly {
     message: Option<String>,
     ticks: u32,
     fonts: Option<(f32, Fonts)>,
+    /// Opened from quick settings: anchored by its right edge, and its back
+    /// button returns there.
+    from_quick: bool,
 }
 
 thread_local! {
@@ -144,6 +147,7 @@ pub fn create(hinst: HINSTANCE) {
                 message: None,
                 ticks: 0,
                 fonts: None,
+                from_quick: false,
             })
         });
     }
@@ -164,7 +168,23 @@ pub fn toggle(kind: Kind, anchor: (i32, i32)) {
         hide();
         return;
     }
+    open(kind, anchor, false);
+}
+
+/// Opens a panel as a page of quick settings: its bottom-right corner at
+/// `anchor` (where quick settings was), with a back button to it.
+pub fn open_page(kind: Kind, anchor: (i32, i32)) {
+    open(kind, anchor, true);
+}
+
+/// Whether the open panel is a page of quick settings.
+pub fn is_quick_page() -> bool {
+    visible() && with(|f| f.from_quick).unwrap_or(false)
+}
+
+fn open(kind: Kind, anchor: (i32, i32), from_quick: bool) {
     let Some(hwnd) = with(|f| {
+        f.from_quick = from_quick;
         f.kind = kind;
         f.anchor = anchor;
         f.hover = None;
@@ -253,7 +273,9 @@ fn resize(hwnd: HWND) {
     let (w, h) = ((W * s).round() as i32, (h * s).round() as i32);
     let m = crate::layout::primary_monitor_rect();
     let margin = (8.0 * s) as i32;
-    let x = (anchor.0 - w / 2).clamp(m.left + margin, m.right - w - margin);
+    let right_aligned = with(|f| f.from_quick).unwrap_or(false);
+    let x = if right_aligned { anchor.0 - w } else { anchor.0 - w / 2 };
+    let x = x.clamp(m.left + margin, m.right - w - margin);
     let y = (anchor.1 - h).max(m.top + margin);
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
@@ -496,9 +518,13 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             with(|f| f.month = (y, m));
         }
         Hit::Back => {
-            // Back to the ^ popup, in the same spot.
-            let anchor = with(|f| f.anchor).unwrap_or_default();
-            crate::tray::toggle_popup(anchor, 1.0);
+            // Back where it was opened from, in the same spot.
+            let (anchor, from_quick) = with(|f| (f.anchor, f.from_quick)).unwrap_or_default();
+            if from_quick {
+                crate::quick::show(anchor);
+            } else {
+                crate::tray::toggle_popup(anchor, 1.0);
+            }
             hide();
             return;
         }

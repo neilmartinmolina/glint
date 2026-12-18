@@ -30,6 +30,19 @@ fn processes() -> Vec<(u32, String)> {
     out
 }
 
+/// The process id of a running app, by exe name (any case).
+pub fn running(name: &str) -> Option<u32> {
+    let name = name.to_lowercase();
+    processes().into_iter().find(|(_, n)| *n == name).map(|(pid, _)| pid)
+}
+
+/// Ends an app by exe name, if it's running.
+pub fn end(name: &str) {
+    if let Some(pid) = running(name) {
+        terminate(pid);
+    }
+}
+
 fn terminate(pid: u32) {
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {

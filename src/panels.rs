@@ -161,6 +161,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 Control::Toggle(c.dock_autohide),
             ),
             row("dock_media", "Show what's playing", "Cover, song and controls on the right of the dock", Control::Toggle(c.dock_media)),
+            row("status_pill", "Wi-Fi, sound and battery next to ^", "Click them for quick settings; off puts them inside ^", Control::Toggle(c.status_pill)),
             row("previews", "Window previews", "Hover an open app to see its windows; click one to switch, \u{00D7} to close", Control::Toggle(c.previews)),
             button(
                 "Kept apps",

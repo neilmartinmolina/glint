@@ -52,15 +52,16 @@ pub struct Status {
     pub net: Net,
     /// Percent and whether it's plugged in; None without a battery.
     pub battery: Option<(u8, bool)>,
-    /// Wi-Fi signal, 0–100, while on Wi-Fi.
+    /// Wi-Fi signal, 0–100, and the network's name, while on Wi-Fi.
     pub signal: Option<u32>,
+    pub ssid: Option<String>,
     /// Energy saver is on.
     pub saver: bool,
 }
 
 impl Status {
     pub fn empty() -> Status {
-        Status { volume: None, muted: false, net: Net::Offline, battery: None, signal: None, saver: false }
+        Status { volume: None, muted: false, net: Net::Offline, battery: None, signal: None, ssid: None, saver: false }
     }
 }
 
@@ -217,16 +218,16 @@ pub fn read(check_network: bool, last: Option<&Status>) -> Status {
         None => (None, false),
     };
     let fresh = NET_CHANGED.swap(false, Ordering::Relaxed) || check_network || last.is_none();
-    let (net, signal) = match last {
-        Some(l) if !fresh => (l.net, l.signal),
+    let (net, signal, ssid) = match last {
+        Some(l) if !fresh => (l.net, l.signal, l.ssid.clone()),
         _ => {
             let net = network();
-            let signal = if net == Net::WiFi { crate::wifi::current().map(|(_, s)| s) } else { None };
-            (net, signal)
+            let cur = if net == Net::WiFi { crate::wifi::current() } else { None };
+            (net, cur.as_ref().map(|(_, s)| *s), cur.map(|(n, _)| n))
         }
     };
     let (battery, saver) = power();
-    Status { volume, muted, net, battery, signal, saver }
+    Status { volume, muted, net, battery, signal, ssid, saver }
 }
 
 /// The speaker glyph for a volume level.
