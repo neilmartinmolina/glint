@@ -792,7 +792,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let font = |h: f32, weight: i32, face: PCWSTR| {
                 CreateFontW(-px(h), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, crate::gfx::pick_face(face, -px(h)))
             };
-            let glyph_font = crate::gfx::icon_font(-px(18.7), false);
+            let glyph_font = crate::gfx::icon_font(-px(18.7), crate::gfx::Weight::Regular);
             let label_font = font(12.0, 400, w!("Segoe UI"));
             SetBkMode(mem, TRANSPARENT);
             let draw = |s: &str, mut r: RECT, f: HFONT, color: COLORREF| {

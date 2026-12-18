@@ -23,6 +23,7 @@ mod identity;
 mod keys;
 mod layout;
 mod media;
+mod menu;
 mod net;
 mod panels;
 mod preview;
@@ -48,7 +49,7 @@ mod widgets;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant, SystemTime};
 
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -258,7 +259,7 @@ fn minimize_all() {
 /// Room kept below windows Glint places, for the dock.
 fn dock_reserve() -> i32 {
     if TAKEOVER.with(|t| t.get()) {
-        dock::reserve(cfg().dock_size)
+        dock::reserve(&cfg())
     } else {
         0
     }
@@ -267,7 +268,7 @@ fn dock_reserve() -> i32 {
 /// Room kept free for the dock in the screen's work area, so maximized
 /// apps stop just above it (the dock only slides away for full screen).
 fn work_area_reserve() -> i32 {
-    dock::reserve(cfg().dock_size)
+    dock::reserve(&cfg())
 }
 
 fn config_stamp() -> Option<SystemTime> {
@@ -827,49 +828,43 @@ fn notify(title: &str, body: &str, warning: bool) {
 }
 
 fn tray_menu(hwnd: HWND) {
+    use crate::menu::Item;
     let c = cfg();
     let takeover = TAKEOVER.with(|t| t.get());
-    let hk = |h: &Option<config::Hotkey>| h.as_ref().map(|h| format!("\t{}", h.text)).unwrap_or_default();
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let add = |id: u32, label: String, checked: bool| {
-            let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, flags, id as usize, &HSTRING::from(label));
-        };
-        match updater::state() {
-            updater::State::Available(r) => {
-                add(CMD_UPDATE, format!("Update to Glint {}", r.version), false);
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            }
-            updater::State::Ready(v) => {
-                add(CMD_UPDATE, format!("Restart to update to Glint {v}"), false);
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            }
-            _ => {}
+    let act = |id: u32, label: String, h: &Option<config::Hotkey>| Item::Action {
+        id,
+        label,
+        shortcut: h.as_ref().map(|h| h.text.clone()),
+        checked: false,
+    };
+    let mut items = Vec::new();
+    match updater::state() {
+        updater::State::Available(r) => {
+            items.push(Item::action(CMD_UPDATE, format!("Update to Glint {}", r.version)));
+            items.push(Item::Separator);
         }
-        add(CMD_SEARCH, format!("Search{}", hk(&c.hotkey_search)), false);
-        add(CMD_ARRANGE, format!("Arrange Pane and Dungaw{}", hk(&c.hotkey_arrange)), false);
-        add(
-            CMD_TASKBAR,
-            format!("{}{}", if takeover { "Use the Windows taskbar" } else { "Use Glint's dock" }, hk(&c.hotkey_taskbar)),
-            false,
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(CMD_LOGIN, "Start Glint when I sign in".into(), c.start_at_login);
-        add(CMD_DEFAULT_BROWSER, "Make Dungaw my default browser…".into(), false);
-        add(CMD_SETTINGS, "Settings…".into(), false);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(CMD_QUIT, "Quit Glint".into(), false);
-
-        let mut pt = POINT::default();
+        updater::State::Ready(v) => {
+            items.push(Item::action(CMD_UPDATE, format!("Restart to update to Glint {v}")));
+            items.push(Item::Separator);
+        }
+        _ => {}
+    }
+    items.push(act(CMD_SEARCH, "Search".into(), &c.hotkey_search));
+    items.push(act(CMD_ARRANGE, "Arrange Pane and Dungaw".into(), &c.hotkey_arrange));
+    items.push(act(CMD_TASKBAR, if takeover { "Use the Windows taskbar" } else { "Use Glint's dock" }.into(), &c.hotkey_taskbar));
+    items.push(Item::Separator);
+    items.push(Item::Action { id: CMD_LOGIN, label: "Start Glint when I sign in".into(), shortcut: None, checked: c.start_at_login });
+    items.push(Item::action(CMD_DEFAULT_BROWSER, "Make Dungaw my default browser…"));
+    items.push(Item::action(CMD_SETTINGS, "Glint settings"));
+    items.push(Item::Separator);
+    items.push(Item::action(CMD_QUIT, "Quit Glint"));
+    let mut pt = POINT::default();
+    unsafe {
         let _ = GetCursorPos(&mut pt);
-        // Without this the menu doesn't close when you click elsewhere.
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-
-        match cmd.0 as u32 {
+    }
+    let cmd = menu::show(items, menu::above_dock(pt)).unwrap_or(0);
+    unsafe {
+        match cmd {
             CMD_UPDATE => updater::install(hwnd, WM_UPDATE_STAGED),
             CMD_SEARCH => search::show(),
             CMD_ARRANGE => arrange_command(),

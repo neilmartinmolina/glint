@@ -403,8 +403,8 @@ fn make_fonts(s: f32) -> Fonts {
         title: font(14.0, 600, w!("Segoe UI")),
         body: font(13.0, 400, w!("Segoe UI")),
         small: font(12.0, 400, w!("Segoe UI")),
-        icon: crate::gfx::icon_font(-((16.5 * s).round() as i32), false),
-        icon_fill: crate::gfx::icon_font(-((16.5 * s).round() as i32), true),
+        icon: crate::gfx::icon_font(-((16.5 * s).round() as i32), crate::gfx::Weight::Regular),
+        icon_fill: crate::gfx::icon_font(-((16.5 * s).round() as i32), crate::gfx::Weight::Fill),
     }
 }
 

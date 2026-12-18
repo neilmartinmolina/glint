@@ -25,6 +25,13 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ClockLayout {
+    TimeOnTop,
+    DateOnTop,
+    OneLine,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Hotkey {
     pub mods: u32,
@@ -55,6 +62,17 @@ pub struct Config {
     pub previews: bool,
     /// Wi-Fi, sound and battery in their own pill next to the ^.
     pub status_pill: bool,
+    /// How roomy the dock is side to side: 1.0 (compact), 1.15
+    /// (comfortable) or 1.3 (wide).
+    pub dock_width: f32,
+    /// Space between the dock's icons and its edges, in pixels at 100%.
+    pub dock_padding: i32,
+    /// Icons grow as the pointer passes over them.
+    pub dock_magnify: bool,
+    /// The dock animates its width and slides icons into place.
+    pub dock_animate: bool,
+    /// The dock's clock: time over date, date over time, or one line.
+    pub clock_layout: ClockLayout,
     /// Open the start menu ("Get Started") when Glint starts.
     pub start_menu_on_launch: bool,
     /// Minimize other windows when Glint starts (the switch to Glint).
@@ -121,6 +139,15 @@ dock_media = true
 previews = true
 # Wi-Fi, sound and battery next to the ^ (off: inside the ^ popup).
 status_pill = true
+# How roomy the dock is side to side: compact, comfortable or wide; the
+# space around its icons in pixels (4-24); icons growing under the pointer;
+# the dock animating as apps come and go.
+dock_width = wide
+dock_padding = 15
+dock_magnify = true
+dock_animate = true
+# The dock's clock: time (time over date), date (date over time) or line.
+clock_layout = time
 # Open the start menu, with your recents, when Glint starts.
 start_menu_on_launch = true
 
@@ -308,6 +335,33 @@ pub fn set(c: &mut Config, key: &str, value: &str) -> Option<bool> {
         "dock_media" => boolean(&value).map(|v| c.dock_media = v).is_some(),
         "previews" => boolean(&value).map(|v| c.previews = v).is_some(),
         "status_pill" => boolean(&value).map(|v| c.status_pill = v).is_some(),
+        "dock_width" => {
+            let v = match value.to_ascii_lowercase().as_str() {
+                "compact" => Some(1.0),
+                "comfortable" => Some(1.15),
+                "wide" => Some(1.3),
+                _ => None,
+            };
+            v.map(|v| c.dock_width = v).is_some()
+        }
+        "dock_padding" => match value.trim_end_matches("px").trim().parse::<i32>() {
+            Ok(v) if (4..=24).contains(&v) => {
+                c.dock_padding = v;
+                true
+            }
+            _ => false,
+        },
+        "dock_magnify" => boolean(&value).map(|v| c.dock_magnify = v).is_some(),
+        "dock_animate" => boolean(&value).map(|v| c.dock_animate = v).is_some(),
+        "clock_layout" => {
+            let v = match value.to_ascii_lowercase().as_str() {
+                "time" => Some(ClockLayout::TimeOnTop),
+                "date" => Some(ClockLayout::DateOnTop),
+                "line" => Some(ClockLayout::OneLine),
+                _ => None,
+            };
+            v.map(|v| c.clock_layout = v).is_some()
+        }
         "start_menu_on_launch" => boolean(&value).map(|v| c.start_menu_on_launch = v).is_some(),
         "pinned" => {
             c.pinned = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
@@ -351,6 +405,11 @@ impl Config {
             && self.dock_autohide == o.dock_autohide
             && self.dock_media == o.dock_media
             && self.status_pill == o.status_pill
+            && self.dock_width == o.dock_width
+            && self.dock_padding == o.dock_padding
+            && self.dock_magnify == o.dock_magnify
+            && self.dock_animate == o.dock_animate
+            && self.clock_layout == o.clock_layout
     }
 
     pub fn same_widgets(&self, o: &Config) -> bool {
@@ -369,6 +428,7 @@ impl Config {
         self.takeover == o.takeover
             && self.windows_key_glint == o.windows_key_glint
             && self.dock_size == o.dock_size
+            && self.dock_padding == o.dock_padding
             && self.start_at_login == o.start_at_login
             && self.fast_startup == o.fast_startup
             && self.hotkey_search == o.hotkey_search
@@ -395,6 +455,11 @@ fn parse_defaults() -> Config {
         dock_media: true,
         previews: true,
         status_pill: true,
+        dock_width: 1.3,
+        dock_padding: 15,
+        dock_magnify: true,
+        dock_animate: true,
+        clock_layout: ClockLayout::TimeOnTop,
         start_menu_on_launch: true,
         minimize_on_start: true,
         close_widget_apps: true,
@@ -526,6 +591,24 @@ impl Config {
         }
     }
 
+    pub fn dock_width_name(&self) -> &'static str {
+        if self.dock_width < 1.07 {
+            "compact"
+        } else if self.dock_width > 1.22 {
+            "wide"
+        } else {
+            "comfortable"
+        }
+    }
+
+    pub fn clock_layout_name(&self) -> &'static str {
+        match self.clock_layout {
+            ClockLayout::TimeOnTop => "time",
+            ClockLayout::DateOnTop => "date",
+            ClockLayout::OneLine => "line",
+        }
+    }
+
     pub fn layout_name(&self) -> &'static str {
         match self.layout {
             Layout::Split => "split",
@@ -558,7 +641,7 @@ mod tests {
         // A quiet save applies one line to the cached settings; it must
         // land where a full re-read would.
         let base = parse(DEFAULT_FILE);
-        for (k, v) in [("pinned", "pane | dungaw"), ("dock_size", "large"), ("widget_pos_clock", "10, 20"), ("status_pill", "false")] {
+        for (k, v) in [("pinned", "pane | dungaw"), ("dock_size", "large"), ("widget_pos_clock", "10, 20"), ("status_pill", "false"), ("dock_width", "compact"), ("dock_padding", "8"), ("clock_layout", "date")] {
             let mut quiet = base.clone();
             assert_eq!(set(&mut quiet, k, v), Some(true));
             let full = parse(&format!("{DEFAULT_FILE}\n{k} = {v}\n"));

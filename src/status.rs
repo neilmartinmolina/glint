@@ -339,6 +339,11 @@ pub fn clock_text() -> String {
     format!("{date}  {time}")
 }
 
+/// The short date ("Fri 18 Dec"), for the dock's stacked clock.
+pub fn short_date() -> String {
+    format_date(Some("ddd d MMM"), 0)
+}
+
 /// The time alone ("11:52 AM" or "11:52"), in the user's format.
 pub fn clock_time() -> String {
     format_time(None, TIME_NOSECONDS.0)

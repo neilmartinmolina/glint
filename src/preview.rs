@@ -413,7 +413,7 @@ unsafe fn paint(hwnd: HWND) {
         CreateFontW(-px(h), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, crate::gfx::pick_face(face, -px(h)))
     };
     let title_f = font(12.5, w!("Segoe UI"));
-    let glyph_f = crate::gfx::icon_font(-px(11.0), false);
+    let glyph_f = crate::gfx::icon_font(-px(11.0), crate::gfx::Weight::Regular);
     let big_glyph = font(11.5, w!("Segoe UI"));
     let text = |s: &str, mut r: RECT, f: HFONT, color: COLORREF, flags: DRAW_TEXT_FORMAT| {
         SelectObject(mem, f.into());

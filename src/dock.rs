@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::glyphs;
-use crate::config::Config;
+use crate::config::{ClockLayout, Config};
 use crate::icons::{self, Icon};
 use crate::media::{self, Command, Now};
 use crate::search::{Act, ACCENT, BG, DIM, LINE, ROW_SEL, TEXT};
@@ -50,6 +50,8 @@ const SH_RUDE_ACTIVATED: u32 = 0x8004;
 const SH_FLASH: u32 = 0x8006;
 const TIMER_CLOCK: usize = 7;
 const TIMER_STATUS: usize = 8;
+const TIMER_LAYOUT: usize = 9;
+const TIMER_MAGNIFY: usize = 10;
 /// A safety net: windows are tracked through events, but re-read them now
 /// and then in case one was missed.
 const SAFETY_REFRESH_MS: u32 = 30_000;
@@ -60,19 +62,32 @@ const CHEVRON_MS: f32 = 180.0;
 const SLIDE: Duration = Duration::from_millis(220);
 
 // Sizes at 100% scale.
-const H: f32 = 48.0;
+// Sizes at 100% (before the dock size and width settings). The dock's
+// height is the icon plus the padding setting above and below it.
 const MARGIN: f32 = 8.0;
-const ICON: f32 = 30.0;
-const SLOT: f32 = 40.0;
-const PAD_X: f32 = 12.0;
-const SEP_W: f32 = 17.0;
+const ICON: f32 = 34.0;
+/// The hover highlight reaches this far past the icon.
+const HOVER_PAD: f32 = 5.0;
+/// One app's slot, side to side, at the compact width.
+const SLOT: f32 = 46.0;
+const SEP_W: f32 = 13.0;
 const MEDIA_W: f32 = 250.0;
-const BUTTON: f32 = 28.0;
-const STATUS_BTN: f32 = 28.0;
+const BUTTON: f32 = 32.0;
+const TRAY_W: f32 = 34.0;
 /// Each icon in the status pill, and the pill's padding on each side.
-const PILL_ICON: f32 = 24.0;
-const PILL_PAD: f32 = 6.0;
-const CLOCK_W: f32 = 132.0;
+const PILL_ICON: f32 = 30.0;
+const PILL_PAD: f32 = 8.0;
+/// Between ^, the pill and the clock (no separators there).
+const GROUP_GAP: f32 = 4.0;
+const CLOCK_W_STACKED: f32 = 92.0;
+const CLOCK_W_LINE: f32 = 140.0;
+/// How big an icon grows right under the pointer (magnify on hover),
+/// limited by the space above it.
+const MAG_MAX: f32 = 1.4;
+/// Smooth resizing: how long the dock takes to settle.
+const LAYOUT_MS: f32 = 220.0;
+/// Unlit Wi-Fi bars: dim, but visible on the dock.
+const UNLIT: COLORREF = COLORREF(88 | (84 << 8) | (80 << 16));
 
 /// How a dock app is opened when it has no window.
 #[derive(Clone, Debug)]
@@ -110,9 +125,14 @@ enum Spot {
     Clock,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Geometry {
     width: i32,
+    height: i32,
+    /// Where app icons' tops sit (the padding).
+    icon_top: i32,
+    /// How many separators belong to the left side (start | apps).
+    left_seps: usize,
     start: RECT,
     apps: Vec<RECT>,
     seps: Vec<i32>,
@@ -132,8 +152,36 @@ struct Fonts {
     icon: HFONT,
     icon_fill: HFONT,
     logo: HFONT,
+    pill: HFONT,
     label: HFONT,
     clock: HFONT,
+    clock_time: HFONT,
+    clock_date: HFONT,
+}
+
+impl Fonts {
+    fn all(&self) -> [HFONT; 10] {
+        [self.title, self.small, self.icon, self.icon_fill, self.logo, self.pill, self.label, self.clock, self.clock_time, self.clock_date]
+    }
+}
+
+/// Smooth resizing: where things were when the dock's contents changed.
+struct LayoutAnim {
+    start: Instant,
+    from_width: i32,
+    /// Each app's slot left edge before, by key. Apps not here grow in.
+    from: HashMap<String, i32>,
+}
+
+impl LayoutAnim {
+    fn t(&self) -> f32 {
+        let t = (self.start.elapsed().as_secs_f32() * 1000.0 / LAYOUT_MS).min(1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+}
+
+fn lerp(a: i32, b: i32, t: f32) -> i32 {
+    a + ((b - a) as f32 * t).round() as i32
 }
 
 struct Dock {
@@ -144,6 +192,8 @@ struct Dock {
     /// Order running (unpinned) apps first appeared in, so they don't jump.
     running_order: Vec<String>,
     icons: HashMap<String, Option<Icon>>,
+    /// The same icons at magnified size (only while magnify is on).
+    icons_big: HashMap<String, Option<Icon>>,
     names: HashMap<String, String>,
     now: Option<Now>,
     art: Option<Icon>,
@@ -169,6 +219,11 @@ struct Dock {
     app_ids: HashMap<isize, Option<String>>,
     /// Windows asking for attention (HSHELL_FLASH) until they're activated.
     flashing: Vec<HWND>,
+    layout_anim: Option<LayoutAnim>,
+    /// The pointer's x over the dock, for magnify on hover.
+    mouse_x: Option<i32>,
+    /// How far magnify is in: 0 (off) to 1, eased in and out.
+    magnify: f32,
 }
 
 /// An app icon being dragged along the dock.
@@ -208,8 +263,8 @@ fn with<R>(f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
 
 /// Space to keep free at the bottom of the main screen for a dock of
 /// this size.
-pub fn reserve(size: f32) -> i32 {
-    ((H + 2.0 * MARGIN) * layout::primary_scale() * size).round() as i32
+pub fn reserve(c: &Config) -> i32 {
+    ((ICON + 2.0 * c.dock_padding as f32 + 2.0 * MARGIN) * layout::primary_scale() * c.dock_size).round() as i32
 }
 
 pub fn set_config(cfg: Config) {
@@ -280,6 +335,7 @@ pub fn create(hinst: HINSTANCE) {
                 items: Vec::new(),
                 running_order: Vec::new(),
                 icons: HashMap::new(),
+                icons_big: HashMap::new(),
                 names: HashMap::new(),
                 now: None,
                 art: None,
@@ -300,6 +356,9 @@ pub fn create(hinst: HINSTANCE) {
                 chevron_anim: None,
                 app_ids: HashMap::new(),
                 flashing: Vec::new(),
+                layout_anim: None,
+                mouse_x: None,
+                magnify: 0.0,
             })
         });
         // Watch windows opening, closing, minimizing and taking focus.
@@ -448,14 +507,14 @@ fn chevron_tick(hwnd: HWND) {
 /// The ^ in `r`, turned `turn` of the way over (0 up, 1 down).
 unsafe fn draw_chevron(dc: HDC, r: RECT, turn: f32, scale: f32, color: COLORREF) {
     let (cx, cy) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
-    let (w, h) = (5.0 * scale, 2.6 * scale);
+    let (w, h) = (6.0 * scale, 3.1 * scale);
     let a = turn * std::f32::consts::PI;
     let (sin, cos) = a.sin_cos();
     let pts: Vec<(f32, f32)> = [(-w, h), (0.0, -h), (w, h)]
         .iter()
         .map(|&(x, y)| (cx + x * cos - y * sin, cy + x * sin + y * cos))
         .collect();
-    crate::gfx::lines_f(dc, &pts, 1.6 * scale, color);
+    crate::gfx::lines_f(dc, &pts, 2.0 * scale, color);
 }
 
 /// The point the start menu hangs from: above the start button.
@@ -463,7 +522,7 @@ fn start_anchor() -> Option<(i32, i32)> {
     // Measured from where the dock sits when shown, even if it's tucked away.
     with(|d| {
         let g = geometry(d);
-        let (x, shown, _, _) = positions(g.width, d.scale);
+        let (x, shown, _, _) = positions(g.width, g.height, d.scale);
         let cx = x + (g.start.left + g.start.right) / 2;
         (cx, shown - (MARGIN * d.scale) as i32)
     })
@@ -742,10 +801,11 @@ pub fn refresh() {
         if d.scale != scale || d.fonts.is_none() {
             d.scale = scale;
             d.icons.clear();
+            d.icons_big.clear();
             d.art = None;
             d.art_bytes = None;
             if let Some(old) = d.fonts.take() {
-                for f in [old.title, old.small, old.icon, old.icon_fill, old.logo, old.label, old.clock] {
+                for f in old.all() {
                     unsafe {
                         let _ = DeleteObject(f.into());
                     }
@@ -753,24 +813,50 @@ pub fn refresh() {
             }
             d.fonts = Some(make_fonts(scale));
         }
-        items.iter().map(|i| i.icon_target.clone()).filter(|t| !d.icons.contains_key(&t.to_lowercase())).collect()
+        let big = cfg.dock_magnify;
+        if !big {
+            d.icons_big.clear();
+        }
+        items
+            .iter()
+            .map(|i| i.icon_target.clone())
+            .filter(|t| !d.icons.contains_key(&t.to_lowercase()) || (big && !d.icons_big.contains_key(&t.to_lowercase())))
+            .collect()
     })
     .unwrap_or_default();
     // Loading icons calls into the shell, which may run other messages:
     // do it without holding the dock's state.
     let size = (ICON * scale).round() as i32;
-    let loaded: Vec<(String, Option<Icon>)> =
-        missing.into_iter().map(|t| (t.to_lowercase(), icons::load(&t, size))).collect();
+    let big_size = (ICON * MAG_MAX * scale).round() as i32;
+    let big = cfg.dock_magnify;
+    let loaded: Vec<(String, Option<Icon>, Option<Option<Icon>>)> = missing
+        .into_iter()
+        .map(|t| (t.to_lowercase(), icons::load(&t, size), big.then(|| icons::load(&t, big_size))))
+        .collect();
 
     let Some(hwnd) = with(|d| {
         d.names = names;
         d.running_order = order;
         d.app_ids = ids;
         d.flashing.retain(|h| unsafe { IsWindow(Some(*h)).as_bool() });
-        d.icons.extend(loaded);
+        for (k, small, large) in loaded {
+            d.icons.insert(k.clone(), small);
+            if let Some(large) = large {
+                d.icons_big.insert(k, large);
+            }
+        }
         // Let go of icons for apps that left the dock.
         d.icons.retain(|k, _| items.iter().any(|i| i.icon_target.to_lowercase() == *k));
+        d.icons_big.retain(|k, _| items.iter().any(|i| i.icon_target.to_lowercase() == *k));
+        // Where things are now, for smooth resizing.
+        let before = geometry(d);
+        let from = shown_lefts(d, &before);
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(d.hwnd, &mut wr);
+        }
         d.items = items;
+        begin_layout_anim(d, wr.right - wr.left, from);
         d.hidden_for_fullscreen = fullscreen;
         if d.autohidden != maximized {
             d.autohidden = maximized;
@@ -847,9 +933,8 @@ fn front_state(fg: HWND) -> (bool, bool) {
 }
 
 /// Where the dock sits when shown and when tucked away below the screen.
-fn positions(width: i32, scale: f32) -> (i32, i32, i32, i32) {
+fn positions(width: i32, h: i32, scale: f32) -> (i32, i32, i32, i32) {
     let m = layout::primary_monitor_rect();
-    let h = (H * scale).round() as i32;
     let x = m.left + ((m.right - m.left) - width) / 2;
     let shown = m.bottom - h - (MARGIN * scale).round() as i32;
     (x, shown, m.bottom + 2, h)
@@ -858,14 +943,17 @@ fn positions(width: i32, scale: f32) -> (i32, i32, i32, i32) {
 /// Sizes the dock to its contents, centers it, and slides it in or out.
 fn place(hwnd: HWND) {
     let popups_open = popups_visible();
-    let Some((width, scale, want, anim)) = with(|d| {
+    let Some((width, height, scale, want, anim)) = with(|d| {
         let want = d.enabled && !d.hidden_for_fullscreen && (!d.autohidden || d.peek || popups_open);
-        (geometry(d).width, d.scale, want, d.anim)
+        let g = geometry(d);
+        // Mid-resize: the width it has reached so far.
+        let width = d.layout_anim.as_ref().map(|a| lerp(a.from_width, g.width, a.t())).unwrap_or(g.width);
+        (width, g.height, d.scale, want, d.anim)
     }) else {
         return;
     };
     unsafe {
-        let (x, shown, hidden, h) = positions(width, scale);
+        let (x, shown, hidden, h) = positions(width, height, scale);
         let visible = IsWindowVisible(hwnd).as_bool();
         let mut r = RECT::default();
         let _ = GetWindowRect(hwnd, &mut r);
@@ -920,12 +1008,17 @@ fn animate(hwnd: HWND) {
 /// While auto-hidden: the mouse at the bottom edge brings the dock up, and
 /// moving away from it lets it slide back down.
 fn peek_tick(hwnd: HWND) {
-    let Some((peek, width, scale)) = with(|d| (d.peek, geometry(d).width, d.scale)) else { return };
+    let Some((peek, width, height, scale)) = with(|d| {
+        let g = geometry(d);
+        (d.peek, g.width, g.height, d.scale)
+    }) else {
+        return;
+    };
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let m = layout::primary_monitor_rect();
-        let (x, shown, _, _) = positions(width, scale);
+        let (x, shown, _, _) = positions(width, height, scale);
         let slack = (24.0 * scale) as i32;
         let want = if peek {
             let near = pt.x >= x - slack && pt.x <= x + width + slack && pt.y >= shown - slack && pt.y <= m.bottom;
@@ -943,62 +1036,172 @@ fn peek_tick(hwnd: HWND) {
 fn geometry(d: &Dock) -> Geometry {
     let s = d.scale.max(0.5);
     let px = |v: f32| (v * s).round() as i32;
-    let h = px(H);
-    let slot = px(SLOT);
-    let icon_top = (h - slot) / 2;
+    let c = d.config.as_ref();
+    let pad = c.map_or(15, |c| c.dock_padding) as f32;
+    // Wider docks space everything out side to side.
+    let k = c.map_or(1.3, |c| c.dock_width);
     let mut g = Geometry::default();
-    let mut x = px(PAD_X);
-    g.start = RECT { left: x, top: icon_top, right: x + slot, bottom: icon_top + slot };
+    let h = px(ICON + 2.0 * pad);
+    let hov = px(ICON + 2.0 * HOVER_PAD).min(h - px(2.0));
+    let top = (h - hov) / 2;
+    g.height = h;
+    g.icon_top = (h - px(ICON)) / 2;
+    let slot = px(SLOT * k);
+    let sep = px(SEP_W * k);
+    let box_at = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: top + hov };
+    // The padding at the ends too: from the dock's edge to the first icon.
+    let end = px((pad - (SLOT * k - ICON) / 2.0).max(4.0));
+    let mut x = end;
+    g.start = box_at(x, slot);
     x += slot;
-    g.seps.push(x + px(SEP_W) / 2);
-    x += px(SEP_W);
+    g.seps.push(x + sep / 2);
+    x += sep;
     for _ in &d.items {
-        g.apps.push(RECT { left: x, top: icon_top, right: x + slot, bottom: icon_top + slot });
+        g.apps.push(box_at(x, slot));
         x += slot;
     }
-    let show_media = d.config.as_ref().is_none_or(|c| c.dock_media);
+    g.left_seps = g.seps.len();
+    let show_media = c.is_none_or(|c| c.dock_media);
     if d.now.is_some() && show_media {
-        g.seps.push(x + px(SEP_W) / 2);
-        x += px(SEP_W);
+        g.seps.push(x + sep / 2);
+        x += sep;
         let art = px(ICON);
-        let top = (h - art) / 2;
-        g.art = Some(RECT { left: x + px(3.0), top, right: x + px(3.0) + art, bottom: top + art });
+        let art_top = (h - art) / 2;
+        g.art = Some(RECT { left: x + px(3.0), top: art_top, right: x + px(3.0) + art, bottom: art_top + art });
         let btn = px(BUTTON);
         let btn_top = (h - btn) / 2;
-        let end = x + px(MEDIA_W);
-        let next = RECT { left: end - btn, top: btn_top, right: end, bottom: btn_top + btn };
+        let media_end = x + px(MEDIA_W * k.sqrt());
+        let next = RECT { left: media_end - btn, top: btn_top, right: media_end, bottom: btn_top + btn };
         let play = RECT { left: next.left - btn, top: btn_top, right: next.left, bottom: btn_top + btn };
         let prev = RECT { left: play.left - btn, top: btn_top, right: play.left, bottom: btn_top + btn };
-        g.text = Some(RECT { left: x + px(3.0) + art + px(9.0), top: 0, right: prev.left - px(4.0), bottom: h });
+        g.text = Some(RECT { left: x + px(3.0) + art + px(10.0), top: 0, right: prev.left - px(4.0), bottom: h });
         g.prev = Some(prev);
         g.play = Some(play);
         g.next = Some(next);
-        x = end;
+        x = media_end;
     }
-    // Tray and status, on the right.
-    g.seps.push(x + px(SEP_W) / 2);
-    x += px(SEP_W);
-    let btn = px(STATUS_BTN);
-    let top = (h - btn) / 2;
-    let square = |x: &mut i32, w: i32| {
-        let r = RECT { left: *x, top, right: *x + w, bottom: top + btn };
-        *x += w;
-        r
-    };
-    // ^ holds the apps' tray icons (and Wi-Fi, sound and battery when the
-    // pill is off).
-    g.tray = square(&mut x, btn);
-    if d.config.as_ref().is_none_or(|c| c.status_pill) {
-        g.seps.push(x + px(SEP_W) / 2);
-        x += px(SEP_W);
+    // ^, the status pill and the clock: one group, one separator before it.
+    g.seps.push(x + sep / 2);
+    x += sep;
+    let gap = px(GROUP_GAP * k);
+    g.tray = box_at(x, px(TRAY_W * k));
+    x = g.tray.right;
+    if c.is_none_or(|c| c.status_pill) {
+        x += gap;
         let n = if d.status.battery.is_some() { 3.0 } else { 2.0 };
-        g.status = Some(square(&mut x, px(2.0 * PILL_PAD + n * PILL_ICON)));
-        g.seps.push(x + px(SEP_W) / 2);
-        x += px(SEP_W);
+        let pill = box_at(x, px(2.0 * PILL_PAD + n * PILL_ICON));
+        x = pill.right;
+        g.status = Some(pill);
     }
-    g.clock = square(&mut x, px(CLOCK_W));
-    g.width = x + px(PAD_X);
+    x += gap;
+    let stacked = c.is_none_or(|c| c.clock_layout != ClockLayout::OneLine);
+    g.clock = box_at(x, px(if stacked { CLOCK_W_STACKED } else { CLOCK_W_LINE }));
+    x = g.clock.right;
+    g.width = x + end;
     g
+}
+
+/// Moves everything right of the apps by `dx` (mid-resize, the right end
+/// stays put against the dock's edge while the apps slide).
+fn shift_right(g: &mut Geometry, dx: i32) {
+    if dx == 0 {
+        return;
+    }
+    let mv = |r: &mut RECT| {
+        r.left += dx;
+        r.right += dx;
+    };
+    for r in [&mut g.art, &mut g.text, &mut g.prev, &mut g.play, &mut g.next, &mut g.status].into_iter().flatten() {
+        mv(r);
+    }
+    mv(&mut g.tray);
+    mv(&mut g.clock);
+    for x in g.seps.iter_mut().skip(g.left_seps) {
+        *x += dx;
+    }
+}
+
+/// Each app's slot left edge as shown right now (mid-animation or not).
+fn shown_lefts(d: &Dock, g: &Geometry) -> HashMap<String, i32> {
+    d.items
+        .iter()
+        .zip(&g.apps)
+        .map(|(it, r)| {
+            let x = match &d.layout_anim {
+                Some(a) => a.from.get(&it.key).map(|f| lerp(*f, r.left, a.t())).unwrap_or(r.left),
+                None => r.left,
+            };
+            (it.key.clone(), x)
+        })
+        .collect()
+}
+
+/// Starts smooth resizing after the items changed, from the old width and
+/// slot positions. Returns whether anything moves.
+fn begin_layout_anim(d: &mut Dock, from_width: i32, from: HashMap<String, i32>) -> bool {
+    let on = d.enabled && d.config.as_ref().is_some_and(|c| c.dock_animate) && unsafe { IsWindowVisible(d.hwnd).as_bool() };
+    if !on || from_width <= 0 {
+        return false;
+    }
+    let g = geometry(d);
+    let moved = g.width != from_width || d.items.iter().zip(&g.apps).any(|(it, r)| from.get(&it.key) != Some(&r.left));
+    if moved {
+        d.layout_anim = Some(LayoutAnim { start: Instant::now(), from_width, from });
+        unsafe {
+            SetTimer(Some(d.hwnd), TIMER_LAYOUT, 15, None);
+        }
+    }
+    moved
+}
+
+/// One frame of smooth resizing.
+fn layout_tick(hwnd: HWND) {
+    let done = with(|d| d.layout_anim.as_ref().is_none_or(|a| a.t() >= 1.0)).unwrap_or(true);
+    if done {
+        with(|d| d.layout_anim = None);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_LAYOUT);
+        }
+    }
+    place(hwnd);
+}
+
+/// How big each app's icon is drawn: magnified near the pointer, growing in
+/// when just added. (1.0 is normal.)
+fn icon_scale(d: &Dock, g: &Geometry, i: usize, cx: i32) -> f32 {
+    let mut m = 1.0;
+    if let (Some(mx), true) = (d.mouse_x, d.magnify > 0.0) {
+        let pad = d.config.as_ref().map_or(15, |c| c.dock_padding) as f32;
+        // Grow up into the padding, never past the dock's edge.
+        let max = MAG_MAX.min(1.0 + (pad - 2.0).max(0.0) / ICON);
+        let slot = g.apps.first().map(|r| r.right - r.left).unwrap_or(1).max(1) as f32;
+        let dist = (mx - cx).abs() as f32 / slot;
+        let fall = (1.0 - (dist / 2.0).powi(2)).max(0.0);
+        m += (max - 1.0) * fall * d.magnify;
+    }
+    if let (Some(a), Some(it)) = (&d.layout_anim, d.items.get(i)) {
+        if !a.from.contains_key(&it.key) {
+            m *= a.t().max(0.05);
+        }
+    }
+    m
+}
+
+/// Eases magnify in or out (TIMER_MAGNIFY).
+fn magnify_tick(hwnd: HWND) {
+    let done = with(|d| {
+        let want = if d.mouse_x.is_some() && d.config.as_ref().is_some_and(|c| c.dock_magnify) && d.drag.is_none() { 1.0 } else { 0.0 };
+        let step = 0.16;
+        d.magnify = if want > d.magnify { (d.magnify + step).min(1.0) } else { (d.magnify - step).max(0.0) };
+        (d.magnify - want).abs() < f32::EPSILON
+    })
+    .unwrap_or(true);
+    unsafe {
+        if done {
+            let _ = KillTimer(Some(hwnd), TIMER_MAGNIFY);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 fn spot_at(d: &Dock, x: i32, y: i32) -> Option<Spot> {
@@ -1221,49 +1424,41 @@ const M_START_TAKEOVER: u32 = 12;
 const M_START_QUIT: u32 = 13;
 
 fn context_menu(spot: Spot) {
-    let owner = crate::main_window();
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let add = |id: u32, label: &str, flags: MENU_ITEM_FLAGS| {
-            let _ = AppendMenuW(menu, MF_STRING | flags, id as usize, &HSTRING::from(label));
-        };
-        let item = match spot {
-            Spot::App(i) => with(|d| d.items.get(i).cloned()).flatten(),
-            _ => None,
-        };
-        match spot {
-            Spot::Start => {
-                add(M_START_WINDOWS, "Windows Start menu", MF_ENABLED);
-                add(M_START_SETTINGS, "Settings…", MF_ENABLED);
-                add(M_START_TAKEOVER, "Use the Windows taskbar", MF_ENABLED);
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-                add(M_START_QUIT, "Quit Glint", MF_ENABLED);
-            }
-            Spot::App(_) => {
-                let Some(it) = &item else { return };
-                add(0, &it.name, MF_DISABLED);
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-                if it.launch.is_some() {
-                    add(M_NEW, if it.windows.is_empty() { "Open" } else { "Open new window" }, MF_ENABLED);
-                }
-                if it.pinned {
-                    add(M_UNPIN, "Remove from dock", MF_ENABLED);
-                } else {
-                    add(M_PIN, "Keep in dock", MF_ENABLED);
-                }
-                if !it.windows.is_empty() {
-                    add(M_CLOSE, if it.windows.len() > 1 { "Close all windows" } else { "Close window" }, MF_ENABLED);
-                }
-            }
-            _ => return,
+    use crate::menu::Item;
+    let item = match spot {
+        Spot::App(i) => with(|d| d.items.get(i).cloned()).flatten(),
+        _ => None,
+    };
+    let mut items = Vec::new();
+    match spot {
+        Spot::Start => {
+            items.push(Item::action(M_START_WINDOWS, "Windows Start menu"));
+            items.push(Item::action(M_START_SETTINGS, "Glint settings"));
+            items.push(Item::action(M_START_TAKEOVER, "Use the Windows taskbar"));
+            items.push(Item::Separator);
+            items.push(Item::action(M_START_QUIT, "Quit Glint"));
         }
-        let mut pt = POINT::default();
+        Spot::App(_) => {
+            let Some(it) = &item else { return };
+            items.push(Item::Header(it.name.clone()));
+            if it.launch.is_some() {
+                items.push(Item::action(M_NEW, if it.windows.is_empty() { "Open" } else { "Open new window" }));
+            }
+            items.push(if it.pinned { Item::action(M_UNPIN, "Remove from dock") } else { Item::action(M_PIN, "Keep in dock") });
+            if !it.windows.is_empty() {
+                items.push(Item::Separator);
+                items.push(Item::action(M_CLOSE, if it.windows.len() > 1 { "Close all windows" } else { "Close window" }));
+            }
+        }
+        _ => return,
+    }
+    let mut pt = POINT::default();
+    unsafe {
         let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, Some(0), owner, None);
-        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        match cmd.0 as u32 {
+    }
+    let cmd = crate::menu::show(items, crate::menu::above_dock(pt)).unwrap_or(0);
+    unsafe {
+        match cmd {
             M_NEW => {
                 if let Some(it) = &item {
                     launch(it);
@@ -1271,7 +1466,7 @@ fn context_menu(spot: Spot) {
             }
             M_PIN | M_UNPIN => {
                 if let Some(it) = &item {
-                    set_pinned(it, cmd.0 as u32 == M_PIN);
+                    set_pinned(it, cmd == M_PIN);
                 }
             }
             M_CLOSE => {
@@ -1341,7 +1536,7 @@ fn drop_index(d: &Dock, g: &Geometry, x: i32) -> usize {
 
 /// Dragged up off the dock: a pinned app gets removed on release.
 fn removing(d: &Dock, drag: &Drag) -> bool {
-    let off = (H * d.scale * 0.9) as i32;
+    let off = (geometry(d).height as f32 * 0.9) as i32;
     drag.y < -off && d.items.get(drag.index).is_some_and(|i| i.pinned)
 }
 
@@ -1383,9 +1578,22 @@ fn finish_drag(drag: Drag) {
     order.insert(target, moved);
     let list: Vec<String> = order.iter().filter(|i| i.pinned).map(|i| i.pin_value.clone()).collect();
     // Show the new order first, so the drop looks instant whatever follows.
+    let moved_key = order.get(target).map(|i| i.key.clone()).unwrap_or_default();
     with(|d| {
         d.running_order = order.iter().filter(|i| !i.pinned).map(|i| i.key.clone()).collect();
         d.items = order;
+        // The others already sit where the gap left them; the dropped icon
+        // glides from the pointer into its slot.
+        let g = geometry(d);
+        let mut from: HashMap<String, i32> = d.items.iter().zip(&g.apps).map(|(it, r)| (it.key.clone(), r.left)).collect();
+        let slot = g.apps.first().map(|r| r.right - r.left).unwrap_or(0);
+        from.insert(moved_key.clone(), drag.x - slot / 2);
+        d.layout_anim = None;
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(d.hwnd, &mut wr);
+        }
+        begin_layout_anim(d, wr.right - wr.left, from);
     });
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1599,8 +1807,17 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let spot = spot_at(d, x, y);
                 let changed = spot != d.hover;
                 d.hover = spot;
-                (changed, spot)
+                // Magnify follows the pointer over the start button and apps.
+                let over_apps = matches!(spot, Some(Spot::App(_)) | Some(Spot::Start));
+                let mag_on = d.config.as_ref().is_some_and(|c| c.dock_magnify);
+                let was = d.mouse_x;
+                d.mouse_x = (mag_on && over_apps).then_some(x);
+                let mag = mag_on && (was.is_some() || d.mouse_x.is_some());
+                (changed || mag, spot)
             });
+            if with(|d| d.mouse_x.is_some() != (d.magnify >= 1.0)).unwrap_or(false) {
+                SetTimer(Some(hwnd), TIMER_MAGNIFY, 15, None);
+            }
             if let Some((true, spot)) = changed {
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 preview_for(spot);
@@ -1617,7 +1834,9 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             with(|d| {
                 d.tracking = false;
                 d.hover = None;
+                d.mouse_x = None;
             });
+            SetTimer(Some(hwnd), TIMER_MAGNIFY, 15, None);
             crate::preview::unhover();
             hide_label();
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1673,6 +1892,8 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let _ = KillTimer(Some(hwnd), TIMER_ZOOM);
                 }
                 TIMER_CHEVRON => chevron_tick(hwnd),
+                TIMER_LAYOUT => layout_tick(hwnd),
+                TIMER_MAGNIFY => magnify_tick(hwnd),
                 TIMER_REFRESH => {
                     let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
                     refresh();
@@ -1804,8 +2025,9 @@ unsafe extern "system" fn label_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 
 fn make_fonts(scale: f32) -> Fonts {
     let font = |px: f32, weight: i32, face: PCWSTR| unsafe {
+        let h = -((px * scale).round() as i32);
         CreateFontW(
-            -((px * scale).round() as i32),
+            h,
             0,
             0,
             0,
@@ -1818,16 +2040,21 @@ fn make_fonts(scale: f32) -> Fonts {
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             0,
-            crate::gfx::pick_face(face, -((px * scale).round() as i32)))
+            crate::gfx::pick_face(face, h),
+        )
     };
+    let icon = |px: f32, w: crate::gfx::Weight| crate::gfx::icon_font(-((px * scale).round() as i32), w);
     Fonts {
-        title: font(12.5, 600, w!("Segoe UI")),
-        small: font(11.0, 400, w!("Segoe UI")),
-        icon: crate::gfx::icon_font(-((14.3 * scale).round() as i32), false),
-        icon_fill: crate::gfx::icon_font(-((14.3 * scale).round() as i32), true),
-        logo: crate::gfx::icon_font(-((20.0 * scale).round() as i32), true),
+        title: font(13.0, 600, w!("Segoe UI")),
+        small: font(11.5, 400, w!("Segoe UI")),
+        icon: icon(18.0, crate::gfx::Weight::Bold),
+        icon_fill: icon(18.0, crate::gfx::Weight::Fill),
+        logo: icon(26.0, crate::gfx::Weight::Fill),
+        pill: icon(21.0, crate::gfx::Weight::Bold),
         label: font(12.5, 400, w!("Segoe UI")),
-        clock: font(12.5, 500, w!("Segoe UI")),
+        clock: font(13.0, 500, w!("Segoe UI")),
+        clock_time: font(13.5, 600, w!("Segoe UI")),
+        clock_date: font(11.5, 400, w!("Segoe UI")),
     }
 }
 
@@ -1869,11 +2096,16 @@ unsafe fn paint(hwnd: HWND) {
         let Some(f) = d.fonts.as_ref() else { return };
         let s = d.scale;
         let px = |v: f32| (v * s).round() as i32;
-        let g = geometry(d);
+        let mut g = geometry(d);
+        // Mid-resize the window is narrower or wider than the layout: the
+        // right end sticks to the dock's right edge.
+        let dx = w - g.width;
+        shift_right(&mut g, dx);
         let hover_bg = |r: RECT| {
             let inset = px(2.0);
-            round_fill(mem, RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset }, px(9.0), ROW_SEL);
+            round_fill(mem, RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset }, px(10.0), ROW_SEL);
         };
+        let magnifying = d.magnify > 0.0;
 
         // Start button.
         let start_hot = d.hover == Some(Spot::Start) || start_open;
@@ -1883,53 +2115,65 @@ unsafe fn paint(hwnd: HWND) {
         text(mem, glyphs::WINDOWS_LOGO, g.start, f.logo, if start_hot { ACCENT } else { TEXT }, DT_CENTER);
 
         for x in &g.seps {
-            fill(mem, RECT { left: *x, top: px(13.0), right: *x + px(1.0).max(1), bottom: h - px(13.0) }, LINE);
+            fill(mem, RECT { left: *x, top: g.icon_top + px(4.0), right: *x + px(1.0).max(1), bottom: h - g.icon_top - px(4.0) }, LINE);
         }
 
         // Apps.
         let fg = GetForegroundWindow();
         let icon_px = px(ICON);
         let order = drag_order(d, &g).unwrap_or_else(|| (0..d.items.len()).map(Some).collect());
-        let draw_icon = |it: &AppItem, ix: i32, iy: i32| match d.icons.get(&it.icon_target.to_lowercase()).and_then(|i| i.as_ref()) {
-            Some(icon) => icons::draw(mem, icon.bmp, icon.size, ix, iy, icon_px),
+        let lefts = shown_lefts(d, &g);
+        let draw_icon = |it: &AppItem, ix: i32, iy: i32, size: i32| {
+            let key = it.icon_target.to_lowercase();
+            // Magnified: the bigger copy, so it stays sharp.
+            let big = if size > icon_px { d.icons_big.get(&key).and_then(|i| i.as_ref()) } else { None };
+            match big.or_else(|| d.icons.get(&key).and_then(|i| i.as_ref())) {
+            Some(icon) => icons::draw(mem, icon.bmp, icon.size, ix, iy, size),
             None => {
-                let box_r = RECT { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px };
-                round_fill(mem, box_r, px(8.0), ROW_SEL);
+                let box_r = RECT { left: ix, top: iy, right: ix + size, bottom: iy + size };
+                round_fill(mem, box_r, px(9.0), ROW_SEL);
                 let letter = it.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
                 text(mem, &letter, box_r, f.title, TEXT, DT_CENTER);
             }
+            }
         };
-        for (slot, r) in order.iter().zip(&g.apps) {
+        for (slot, target) in order.iter().zip(&g.apps) {
             let Some(i) = *slot else { continue };
             let it = &d.items[i];
-            if d.hover == Some(Spot::App(i)) {
-                hover_bg(*r);
+            // Sliding into place, or where the drag put it.
+            let left = if d.drag.is_some_and(|dr| dr.active) { target.left } else { lefts.get(&it.key).copied().unwrap_or(target.left) };
+            let r = RECT { left, right: left + (target.right - target.left), ..*target };
+            if d.hover == Some(Spot::App(i)) && !magnifying {
+                hover_bg(r);
             }
             // Asking for attention: an amber ring until it's opened.
             if it.windows.iter().any(|w| d.flashing.contains(w)) {
                 let inset = px(2.0);
                 let ring = RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset };
-                crate::gfx::round_outline(mem, ring, px(9.0), ACCENT, (1.5 * s).max(1.0));
+                crate::gfx::round_outline(mem, ring, px(10.0), ACCENT, (1.6 * s).max(1.0));
             }
-            let ix = r.left + (r.right - r.left - icon_px) / 2;
-            let iy = r.top + (r.bottom - r.top - icon_px) / 2 - px(1.0);
-            draw_icon(it, ix, iy);
+            let cx = (r.left + r.right) / 2;
+            let m = icon_scale(d, &g, i, cx);
+            let size = (icon_px as f32 * m).round() as i32;
+            // Magnified icons grow upward from their resting bottom edge.
+            let bottom = g.icon_top + icon_px;
+            let iy = if m > 1.0 { bottom - size } else { g.icon_top + (icon_px - size) / 2 };
+            draw_icon(it, cx - size / 2, iy, size);
             // Open: a dot; in front: an amber bar.
             if !it.windows.is_empty() {
                 let active = it.windows.contains(&fg);
-                let cx = (r.left + r.right) / 2;
                 let y = r.bottom - px(2.0);
-                let (half, color) = if active { (px(6.0), ACCENT) } else { (px(1.5), DIM) };
+                let (half, color) = if active { (px(7.0), ACCENT) } else { (px(2.0), DIM) };
                 round_fill(mem, RECT { left: cx - half, top: y - px(1.5), right: cx + half, bottom: y + px(1.5) }, px(3.0), color);
             }
         }
 
         // The app being dragged follows the mouse.
         if let Some(dr) = d.drag.filter(|dr| dr.active) {
-            if let (Some(it), Some(first)) = (d.items.get(dr.index), g.apps.first()) {
-                let iy = first.top + (first.bottom - first.top - icon_px) / 2 - px(4.0);
+            if let Some(it) = d.items.get(dr.index) {
+                let iy = g.icon_top - px(3.0);
                 let iy = if removing(d, &dr) { iy - px(6.0) } else { iy };
-                draw_icon(it, dr.x - icon_px / 2, iy);
+                draw_icon(it, dr.x - icon_px / 2, iy, icon_px);
             }
         }
 
@@ -1953,9 +2197,9 @@ unsafe fn paint(hwnd: HWND) {
             }
             let mid = (text_r.top + text_r.bottom) / 2;
             let title = if now.title.is_empty() { "Playing".to_string() } else { now.title.clone() };
-            text(mem, &title, RECT { bottom: mid + px(1.0), top: mid - px(16.0), ..text_r }, f.title, TEXT, DT_LEFT);
+            text(mem, &title, RECT { bottom: mid + px(1.0), top: mid - px(17.0), ..text_r }, f.title, TEXT, DT_LEFT);
             let sub = if now.artist.is_empty() { app_label(&now.app_id) } else { now.artist.clone() };
-            text(mem, &sub, RECT { top: mid + px(1.0), bottom: mid + px(16.0), ..text_r }, f.small, DIM, DT_LEFT);
+            text(mem, &sub, RECT { top: mid + px(1.0), bottom: mid + px(17.0), ..text_r }, f.small, DIM, DT_LEFT);
             let buttons = [
                 (g.prev, Spot::Prev, glyphs::SKIP_BACK),
                 (g.play, Spot::Play, if now.playing { glyphs::PAUSE } else { glyphs::PLAY }),
@@ -1972,7 +2216,7 @@ unsafe fn paint(hwnd: HWND) {
             }
         }
 
-        // ^ (Wi-Fi, sound, battery, tray icons) and the clock.
+        // ^, the status pill and the clock.
         let open = tray_open();
         let hot = d.hover == Some(Spot::Tray) || open;
         if hot {
@@ -1993,24 +2237,35 @@ unsafe fn paint(hwnd: HWND) {
             match st.net {
                 Net::WiFi => {
                     let level = icons::wifi_level(st.signal.unwrap_or(100));
-                    text(mem, glyphs::WIFI_HIGH, slot(0), f.icon, LINE, DT_CENTER);
-                    text(mem, status::wifi_glyph(level), slot(0), f.icon, color, DT_CENTER);
+                    text(mem, glyphs::WIFI_HIGH, slot(0), f.pill, UNLIT, DT_CENTER);
+                    text(mem, status::wifi_glyph(level), slot(0), f.pill, color, DT_CENTER);
                 }
-                Net::Wired => text(mem, glyphs::NETWORK, slot(0), f.icon, color, DT_CENTER),
-                Net::Offline => text(mem, glyphs::WIFI_SLASH, slot(0), f.icon, DIM, DT_CENTER),
+                Net::Wired => text(mem, glyphs::NETWORK, slot(0), f.pill, color, DT_CENTER),
+                Net::Offline => text(mem, glyphs::WIFI_SLASH, slot(0), f.pill, DIM, DT_CENTER),
             }
-            text(mem, status::volume_glyph(st.volume, st.muted), slot(1), f.icon, color, DT_CENTER);
+            text(mem, status::volume_glyph(st.volume, st.muted), slot(1), f.pill, color, DT_CENTER);
             if let Some((pct, plugged)) = st.battery {
                 let low = !plugged && pct <= 15;
                 let c = if low { COLORREF(80 | (90 << 8) | (230 << 16)) } else { color };
-                text(mem, status::battery_glyph(pct, plugged), slot(2), f.icon, c, DT_CENTER);
+                text(mem, status::battery_glyph(pct, plugged), slot(2), f.pill, c, DT_CENTER);
             }
         }
         let calendar_open = flyouts::visible_kind() == Some(Kind::Calendar);
         if d.hover == Some(Spot::Clock) || calendar_open {
             hover_bg(g.clock);
         }
-        text(mem, &status::clock_text(), g.clock, f.clock, if calendar_open { ACCENT } else { TEXT }, DT_CENTER);
+        let clock_color = if calendar_open { ACCENT } else { TEXT };
+        let layout = d.config.as_ref().map_or(ClockLayout::TimeOnTop, |c| c.clock_layout);
+        if layout == ClockLayout::OneLine {
+            text(mem, &status::clock_text(), g.clock, f.clock, clock_color, DT_CENTER);
+        } else {
+            let mid = (g.clock.top + g.clock.bottom) / 2;
+            let upper = RECT { top: mid - px(17.0), bottom: mid, ..g.clock };
+            let lower = RECT { top: mid, bottom: mid + px(16.0), ..g.clock };
+            let (time_r, date_r) = if layout == ClockLayout::TimeOnTop { (upper, lower) } else { (lower, upper) };
+            text(mem, &status::clock_time(), time_r, f.clock_time, clock_color, DT_CENTER);
+            text(mem, &status::short_date(), date_r, f.clock_date, if calendar_open { ACCENT } else { DIM }, DT_CENTER);
+        }
     });
 
     drop(shapes);

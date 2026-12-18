@@ -22,7 +22,8 @@ until a newer one arrives or you choose Try again in Settings › About.
 
 ## What it does (v0.5.10)
 
-- **The dock:** a centered bar at the bottom, Mac style:
+- **The dock:** a centered bar at the bottom, Mac style. Settings › Dock look sets its width, the
+  space around its icons, magnify on hover, smooth resizing and how the clock stacks:
   - **Windows logo:** Glint's start menu (the search box, opening upward). Right-click for
     Windows' own Start menu, settings, switching back to the Windows taskbar, or quitting.
   - **Apps:** pinned apps (Dungaw and Pane to start with) and every open app, with their icons.

@@ -33,6 +33,7 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
     "Wi-Fi, sound and battery have their own spot next to ^. Click it for quick settings: Wi-Fi, Bluetooth, airplane mode, brightness, volume and more.",
+    "A bigger, roomier dock with magnify on hover and smooth resizing. Make it yours in Settings › Dock look.",
     "Rearranging dock icons is instant: the new order shows the moment you let go.",
     "New icons throughout (Phosphor), and Glint does next to nothing while nothing changes.",
 ];
@@ -46,7 +47,7 @@ pub enum Mode {
     WhatsNew,
 }
 
-const SECTIONS: &[&str] = &["General", "Dock", "Widgets", "Weather", "Windows", "Apps", "Search", "Shortcuts", "Updates", "About"];
+const SECTIONS: &[&str] = &["General", "Dock", "Dock look", "Widgets", "Weather", "Windows", "Apps", "Search", "Shortcuts", "Updates", "About"];
 
 #[derive(Clone, Debug)]
 enum Control {
@@ -171,6 +172,23 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             ),
         ],
         2 => vec![
+            row(
+                "dock_width",
+                "Dock width",
+                "How roomy the dock is from side to side",
+                Control::Choice(opts(&[("Compact", "compact"), ("Comfortable", "comfortable"), ("Wide", "wide")]), c.dock_width_name().into()),
+            ),
+            row("dock_padding", "Space around icons", "Between the dock's icons and its edges", Control::Slider { min: 4, max: 24, value: c.dock_padding, unit: " px" }),
+            row("dock_magnify", "Magnify on hover", "Icons grow as the pointer passes over them", Control::Toggle(c.dock_magnify)),
+            row("dock_animate", "Smooth resizing", "The dock grows and shrinks as apps open and close, and icons slide into place", Control::Toggle(c.dock_animate)),
+            row(
+                "clock_layout",
+                "Clock",
+                "How the time and date stack in the dock",
+                Control::Choice(opts(&[("Time on top", "time"), ("Date on top", "date"), ("One line", "line")]), c.clock_layout_name().into()),
+            ),
+        ],
+        3 => vec![
             row("widgets", "Show widgets on the desktop", "Drag them anywhere; Glint remembers where", Control::Toggle(c.widgets)),
             row("widget_clock", "Clock & calendar", "The time, the date and the week ahead", Control::Toggle(c.widget_clock)),
             row("widget_weather", "Weather", "Now and the next four days, for your city", Control::Toggle(c.widget_weather)),
@@ -178,7 +196,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             row("widget_media", "Now playing", "Cover, song and controls", Control::Toggle(c.widget_media)),
             button("Positions", "Put every widget back in the top-right corner", "Reset", Action::ResetWidgets),
         ],
-        3 => vec![
+        4 => vec![
             row(
                 "weather_city",
                 "City",
@@ -192,7 +210,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 Control::Choice(opts(&[("\u{00B0}C", "c"), ("\u{00B0}F", "f")]), if c.weather_fahrenheit { "f" } else { "c" }.into()),
             ),
         ],
-        4 => vec![
+        5 => vec![
             row(
                 "layout",
                 "Arrange shows",
@@ -208,7 +226,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             row("gap", "Space between windows", "Around and between Pane and Dungaw", Control::Slider { min: 0, max: 24, value: c.gap, unit: " px" }),
             button("Arrange now", "Put Pane and Dungaw side by side again", "Arrange", Action::Arrange),
         ],
-        5 => vec![
+        6 => vec![
             row("dungaw", "Dungaw", &path_desc(&c.dungaw), Control::Path),
             row("pane", "Pane", &path_desc(&c.pane), Control::Path),
             button(
@@ -219,7 +237,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             ),
             button("Open folders in Pane", "In Pane, open About and turn on Default file manager", "Open Pane", Action::OpenPane),
         ],
-        6 => {
+        7 => {
             let mut engines = opts(config::ENGINES);
             if !config::ENGINES.iter().any(|(_, u)| *u == c.search_url) {
                 engines.push(("Custom".into(), c.search_url.clone()));
@@ -229,7 +247,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 button("Recents", "What you opened from the start menu, shown below Dungaw and Pane", "Clear", Action::ClearRecents),
             ]
         }
-        7 => vec![
+        8 => vec![
             row("hotkey_search", "Search", "Opens search anywhere", Control::Hotkey(hotkey_text(&c.hotkey_search))),
             row("hotkey_arrange", "Arrange Pane and Dungaw", "Opens and places them side by side", Control::Hotkey(hotkey_text(&c.hotkey_arrange))),
             row(
@@ -239,7 +257,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 Control::Hotkey(hotkey_text(&c.hotkey_taskbar)),
             ),
         ],
-        8 => {
+        9 => {
             use crate::updater::State;
             let last = crate::updater::last_checked().map(|t| format!(" \u{00B7} last checked {t}")).unwrap_or_default();
             let (label, desc, button, action) = match crate::updater::state() {

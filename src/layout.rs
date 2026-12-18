@@ -305,12 +305,49 @@ pub fn set_work_area_reserve(reserve_bottom: i32) {
     }
 }
 
+/// Windows leaves already-maximized windows at their old size when the work
+/// area changes: stretch or shrink each one on the main screen so its
+/// bottom meets the new work area (the dock's height can change now).
+/// Runs on the work-area helper thread; never waits on the windows.
+fn refit_maximized(area: RECT) {
+    unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
+        (*(lp.0 as *mut Vec<HWND>)).push(h);
+        BOOL(1)
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut Vec<HWND> as isize));
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        for h in all {
+            if !IsWindowVisible(h).as_bool() || !IsZoomed(h).as_bool() || MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != primary {
+                continue;
+            }
+            let mut r = RECT::default();
+            let mut frame = RECT::default();
+            if GetWindowRect(h, &mut r).is_err() {
+                continue;
+            }
+            // The visible frame (the window rect includes invisible borders).
+            if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut frame as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_err() {
+                frame = r;
+            }
+            if (frame.bottom - area.bottom).abs() <= 1 || frame.top > area.bottom {
+                continue;
+            }
+            let border = r.bottom - frame.bottom;
+            let height = area.bottom + border - r.top;
+            let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
+}
+
 /// Sets the work area. Telling every app about it waits on each of them,
 /// so it happens off Glint's window thread: a frozen app can't freeze Glint.
 fn apply_work_area(r: RECT) {
     let set = move || unsafe {
         let mut r = r;
         let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut r as *mut RECT).cast()), SPIF_SENDCHANGE);
+        refit_maximized(r);
     };
     // Wait a moment so it's normally done before Glint goes on (windows it
     // places right after see the new area), but never for long.

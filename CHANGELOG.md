@@ -2,6 +2,20 @@
 
 ## 0.5.10
 
+- A bigger, roomier dock: 34 px icons with space all around them (15 px by default), more room
+  side to side, bolder icons for Wi-Fi, sound, battery and the media controls, and a clock that
+  stacks the time over the date. ^, the status pill and the clock sit together without
+  separators. New Settings › Dock look: width (compact, comfortable, wide), space around icons
+  (4–24 px), magnify on hover, smooth resizing, and the clock (time on top, date on top, or one
+  line).
+- Magnify on hover: icons grow as the pointer passes over them, Mac style.
+- Smooth resizing: the dock animates its width as apps open and close, new icons grow in, and a
+  dropped icon glides into its slot.
+- Glint's right-click menus (the dock, its start button and Glint's tray icon) are Glint's own
+  now: dark, rounded, and always above the dock instead of behind it.
+- Maximized windows are resized to fit when the dock's height changes (Windows doesn't do this
+  by itself).
+
 - Wi-Fi, sound and battery move out of the ^ popup into their own pill between ^ and the clock
   (Settings › Dock, on by default; off puts them back in ^). Click it for quick settings, modelled
   on Windows 11's: Wi-Fi and Bluetooth tiles (toggle on the left, `>` on the right for the network

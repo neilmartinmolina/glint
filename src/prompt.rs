@@ -204,7 +204,7 @@ unsafe fn paint(hwnd: HWND) {
         let font = |h: f32, weight: i32, face: PCWSTR| {
             CreateFontW(-px(h), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, crate::gfx::pick_face(face, -px(h)))
         };
-        let (title_f, body_f, btn_f, glyph_f) = (font(15.0, 600, w!("Segoe UI")), font(13.0, 400, w!("Segoe UI")), font(13.0, 600, w!("Segoe UI")), crate::gfx::icon_font(-px(19.8), false));
+        let (title_f, body_f, btn_f, glyph_f) = (font(15.0, 600, w!("Segoe UI")), font(13.0, 400, w!("Segoe UI")), font(13.0, 600, w!("Segoe UI")), crate::gfx::icon_font(-px(19.8), crate::gfx::Weight::Regular));
         let text = |s: &str, mut r: RECT, f: HFONT, color: COLORREF, flags: DRAW_TEXT_FORMAT| {
             SelectObject(mem, f.into());
             SetTextColor(mem, color);

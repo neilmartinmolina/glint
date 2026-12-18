@@ -28,12 +28,22 @@ pub fn startup() {
 
 // Phosphor's icons (MIT), cut down to the glyphs in glyphs.rs.
 static PHOSPHOR: &[u8] = include_bytes!("../assets/phosphor.ttf");
+static PHOSPHOR_BOLD: &[u8] = include_bytes!("../assets/phosphor-bold.ttf");
 static PHOSPHOR_FILL: &[u8] = include_bytes!("../assets/phosphor-fill.ttf");
+
+/// Which Phosphor weight to draw with.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Weight {
+    Regular,
+    /// Thicker strokes: the dock, where icons are small and must read at a glance.
+    Bold,
+    Fill,
+}
 
 /// Adds the icon fonts for Glint alone: nothing is installed, and they go
 /// away with the process.
 fn load_icon_fonts() {
-    for data in [PHOSPHOR, PHOSPHOR_FILL] {
+    for data in [PHOSPHOR, PHOSPHOR_BOLD, PHOSPHOR_FILL] {
         let mut n = 0u32;
         let h = unsafe { AddFontMemResourceEx(data.as_ptr().cast(), data.len() as u32, None, &mut n) };
         if h.is_invalid() || n == 0 {
@@ -46,8 +56,12 @@ fn load_icon_fonts() {
 /// glyph's em size), regular or filled. The caller owns the font. Made
 /// directly, not through `pick_face`: fonts added from memory can't be
 /// enumerated, so the installed-face check would miss them.
-pub fn icon_font(height: i32, filled: bool) -> HFONT {
-    let face = if filled { w!("Phosphor-Fill") } else { w!("Phosphor") };
+pub fn icon_font(height: i32, weight: Weight) -> HFONT {
+    let face = match weight {
+        Weight::Regular => w!("Phosphor"),
+        Weight::Bold => w!("Phosphor-Bold"),
+        Weight::Fill => w!("Phosphor-Fill"),
+    };
     unsafe {
         CreateFontW(
             height,
