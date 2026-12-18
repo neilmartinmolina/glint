@@ -260,6 +260,55 @@ pub unsafe fn polygon(dc: HDC, pts: &[(f32, f32)], color: COLORREF) {
     }
 }
 
+/// An arc of the circle around (cx, cy), stroked with round ends. Angles
+/// in degrees, clockwise from 3 o'clock (so 270 is straight up).
+pub unsafe fn arc(dc: HDC, cx: f32, cy: f32, radius: f32, start: f32, sweep: f32, width: f32, color: COLORREF) {
+    let Some(s) = Surface::new(dc) else { return };
+    let pen = s.pen(color, width);
+    let d = 2.0 * radius;
+    let _ = GdipDrawArc(s.g, pen, cx - radius, cy - radius, d, d, start, sweep);
+    let _ = GdipDeletePen(pen);
+}
+
+/// A rounded rectangle path in float coordinates (`radius` per corner).
+unsafe fn rounded_path_f(x: f32, y: f32, w: f32, h: f32, radius: f32) -> *mut GpPath {
+    let mut path: *mut GpPath = std::ptr::null_mut();
+    let _ = GdipCreatePath(FillModeAlternate, &mut path);
+    let d = (2.0 * radius).min(w).min(h).max(0.0);
+    if d < 0.5 {
+        let _ = GdipAddPathRectangle(path, x, y, w, h);
+        return path;
+    }
+    let _ = GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+    let _ = GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+    let _ = GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+    let _ = GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+    let _ = GdipClosePathFigure(path);
+    path
+}
+
+/// A filled rounded rectangle at sub-pixel positions (small icons).
+pub unsafe fn round_rect_f(dc: HDC, x: f32, y: f32, w: f32, h: f32, radius: f32, color: COLORREF) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let Some(s) = Surface::new(dc) else { return };
+    let path = rounded_path_f(x, y, w, h, radius);
+    s.fill_path(path, color);
+    let _ = GdipDeletePath(path);
+}
+
+/// A rounded rectangle's outline at sub-pixel positions, centred on the
+/// given edges.
+pub unsafe fn round_outline_f(dc: HDC, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: COLORREF) {
+    let Some(s) = Surface::new(dc) else { return };
+    let path = rounded_path_f(x, y, w, h, radius);
+    let pen = s.pen(color, width);
+    let _ = GdipDrawPath(s.g, pen, path);
+    let _ = GdipDeletePen(pen);
+    let _ = GdipDeletePath(path);
+}
+
 /// Rounds an image's corners smoothly: paints `bg` outside the rounded
 /// rectangle `r` (call right after drawing the image there).
 pub unsafe fn round_corners(dc: HDC, r: RECT, diameter: i32, bg: COLORREF) {

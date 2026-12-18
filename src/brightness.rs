@@ -147,11 +147,15 @@ impl Way {
 
     fn set(&self, p: u8) {
         let ok = match self {
-            Way::Wmi(svc) => wmi_set(svc, p).is_some(),
+            // Some laptops' WMI reads but won't set: try DDC/CI too.
+            Way::Wmi(svc) => wmi_set(svc, p).is_some() || ddc_set(p),
             Way::Ddc => ddc_set(p),
         };
         if !ok {
-            util::log(&format!("brightness: couldn't set {p}%"));
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                util::log(&format!("brightness: couldn't set {p}%"));
+            }
         }
     }
 }
@@ -190,19 +194,31 @@ fn wmi_get(svc: &IWbemServices) -> Option<u8> {
 }
 
 fn wmi_set(svc: &IWbemServices, p: u8) -> Option<()> {
-    let inst = wmi_first(svc, "SELECT * FROM WmiMonitorBrightnessMethods WHERE Active=TRUE")?;
+    // Each step logs where it failed, so a screen that refuses is findable.
+    let fail = |step: &str, e: windows::core::Error| {
+        util::log(&format!("brightness: WMI {step} failed: {e}"));
+    };
+    let Some(inst) = wmi_first(svc, "SELECT * FROM WmiMonitorBrightnessMethods WHERE Active=TRUE") else {
+        util::log("brightness: WMI has no brightness methods for this screen");
+        return None;
+    };
     let mut path = VARIANT::default();
     unsafe {
-        inst.Get(w!("__PATH"), 0, &mut path, None, None).ok()?;
+        inst.Get(w!("__PATH"), 0, &mut path, None, None).map_err(|e| fail("path", e)).ok()?;
         let path = BSTR::try_from(&path).ok()?;
         let mut class: Option<IWbemClassObject> = None;
-        svc.GetObject(&BSTR::from("WmiMonitorBrightnessMethods"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None).ok()?;
+        svc.GetObject(&BSTR::from("WmiMonitorBrightnessMethods"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None)
+            .map_err(|e| fail("class", e))
+            .ok()?;
         let mut sig: Option<IWbemClassObject> = None;
-        class?.GetMethod(w!("WmiSetBrightness"), 0, &mut sig, std::ptr::null_mut()).ok()?;
-        let args = sig?.SpawnInstance(0).ok()?;
-        args.Put(w!("Timeout"), 0, &VARIANT::from(0u32), 0).ok()?;
-        args.Put(w!("Brightness"), 0, &VARIANT::from(p), 0).ok()?;
-        svc.ExecMethod(&path, &BSTR::from("WmiSetBrightness"), WBEM_GENERIC_FLAG_TYPE(0), None, &args, None, None).ok()?;
+        class?.GetMethod(w!("WmiSetBrightness"), 0, &mut sig, std::ptr::null_mut()).map_err(|e| fail("method", e)).ok()?;
+        let args = sig?.SpawnInstance(0).map_err(|e| fail("arguments", e)).ok()?;
+        // WMI passes uint32 as a signed 32-bit VARIANT (VT_I4), and uint8 as VT_UI1.
+        args.Put(w!("Timeout"), 0, &VARIANT::from(0i32), 0).map_err(|e| fail("timeout", e)).ok()?;
+        args.Put(w!("Brightness"), 0, &VARIANT::from(p), 0).map_err(|e| fail("level", e)).ok()?;
+        svc.ExecMethod(&path, &BSTR::from("WmiSetBrightness"), WBEM_GENERIC_FLAG_TYPE(0), None, &args, None, None)
+            .map_err(|e| fail("call", e))
+            .ok()?;
     }
     Some(())
 }

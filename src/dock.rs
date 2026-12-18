@@ -79,13 +79,15 @@ const PILL_ICON: f32 = 30.0;
 const PILL_PAD: f32 = 8.0;
 /// Between ^, the pill and the clock (no separators there).
 const GROUP_GAP: f32 = 4.0;
-const CLOCK_W_STACKED: f32 = 92.0;
+const CLOCK_W_STACKED: f32 = 100.0;
 const CLOCK_W_LINE: f32 = 140.0;
 /// How big an icon grows right under the pointer (magnify on hover),
 /// limited by the space above it.
 const MAG_MAX: f32 = 1.4;
 /// Smooth resizing: how long the dock takes to settle.
 const LAYOUT_MS: f32 = 220.0;
+/// The date under (or over) the time: softer than the time, easy to read.
+const DATE: COLORREF = COLORREF(200 | (196 << 8) | (190 << 16));
 /// Unlit Wi-Fi bars: dim, but visible on the dock.
 const UNLIT: COLORREF = COLORREF(88 | (84 << 8) | (80 << 16));
 
@@ -120,8 +122,9 @@ enum Spot {
     Play,
     Next,
     Tray,
-    /// Wi-Fi, sound and battery: opens quick settings.
-    Status,
+    /// Wi-Fi (0), sound (1) or battery (2) in the pill: each has its own
+    /// label; a click anywhere on the pill opens quick settings.
+    Status(u8),
     Clock,
 }
 
@@ -1220,14 +1223,26 @@ fn spot_at(d: &Dock, x: i32, y: i32) -> Option<Spot> {
         (g.play, Spot::Play),
         (g.next, Spot::Next),
         (Some(g.tray), Spot::Tray),
-        (g.status, Spot::Status),
         (Some(g.clock), Spot::Clock),
     ] {
         if r.as_ref().is_some_and(inside) {
             return Some(spot);
         }
     }
+    if let Some(p) = g.status.filter(inside) {
+        let n = if d.status.battery.is_some() { 3 } else { 2 };
+        let i = pill_slots(&p, d.scale, n).iter().position(|r| x < r.right).unwrap_or(n - 1);
+        return Some(Spot::Status(i as u8));
+    }
     None
+}
+
+/// The pill's icon spots, side by side and centred in it.
+fn pill_slots(pill: &RECT, scale: f32, n: usize) -> Vec<RECT> {
+    let w = (PILL_ICON * scale).round() as i32;
+    let total = w * n as i32;
+    let left = (pill.left + pill.right - total) / 2;
+    (0..n as i32).map(|i| RECT { left: left + i * w, right: left + (i + 1) * w, ..*pill }).collect()
 }
 
 // --- Clicks --------------------------------------------------------------
@@ -1281,7 +1296,7 @@ fn click(spot: Spot) {
             }
             repaint();
         }
-        Spot::Status => {
+        Spot::Status(_) => {
             // Quick settings' right edge lines up with the pill's.
             let Some(anchor) = with(|d| {
                 let g = geometry(d);
@@ -1635,25 +1650,24 @@ fn hover_text(d: &Dock, spot: Spot) -> String {
         Spot::Next => "Next".into(),
         Spot::Tray if d.config.as_ref().is_none_or(|c| c.status_pill) => "Show hidden icons".into(),
         Spot::Tray => "Wi-Fi, sound, battery and tray icons \u{2014} scroll for volume".into(),
-        Spot::Status => {
-            let st = &d.status;
-            let net = match (st.net, &st.ssid) {
-                (Net::WiFi, Some(name)) => format!("Wi-Fi: {name}"),
-                (Net::WiFi, None) => "Wi-Fi".into(),
-                (Net::Wired, _) => "Wired".into(),
-                (Net::Offline, _) => "Not connected".into(),
-            };
-            let vol = match st.volume {
-                Some(_) if st.muted => "Muted".to_string(),
-                Some(v) => format!("Volume {}%", (v * 100.0).round() as i32),
-                None => "No sound output".into(),
-            };
-            match st.battery {
-                Some((p, true)) => format!("{net} \u{00B7} {vol} \u{00B7} Battery {p}%, plugged in"),
-                Some((p, false)) => format!("{net} \u{00B7} {vol} \u{00B7} Battery {p}%"),
-                None => format!("{net} \u{00B7} {vol}"),
-            }
-        }
+        Spot::Status(0) => match (d.status.net, &d.status.ssid, d.status.signal) {
+            (Net::WiFi, Some(name), Some(sig)) => format!("{name} \u{00B7} signal {sig}%"),
+            (Net::WiFi, Some(name), None) => name.clone(),
+            (Net::WiFi, None, _) => "Wi-Fi".into(),
+            (Net::Wired, _, _) => "Wired network".into(),
+            (Net::Offline, _, _) => "Not connected".into(),
+        },
+        Spot::Status(1) => match d.status.volume {
+            Some(v) if d.status.muted => format!("Muted ({}%)", (v * 100.0).round() as i32),
+            Some(v) => format!("Volume {}%", (v * 100.0).round() as i32),
+            None => "No sound output".into(),
+        },
+        Spot::Status(_) => match d.status.battery {
+            Some((p, true)) if p >= 100 => "Battery 100%, plugged in".into(),
+            Some((p, true)) => format!("Battery {p}%, charging"),
+            Some((p, false)) => format!("Battery {p}%"),
+            None => String::new(),
+        },
         Spot::Clock => status::long_date(),
     }
 }
@@ -1667,7 +1681,7 @@ fn app_label(app_id: &str) -> String {
 
 fn show_label(spot: Spot) {
     // Quick settings is up over the pill: the label would cover its footer.
-    if spot == Spot::Status && pill_open() {
+    if matches!(spot, Spot::Status(_)) && pill_open() {
         hide_label();
         return;
     }
@@ -1681,7 +1695,13 @@ fn show_label(spot: Spot) {
             Spot::Play => g.play.unwrap_or_default(),
             Spot::Next => g.next.unwrap_or_default(),
             Spot::Tray => g.tray,
-            Spot::Status => g.status.unwrap_or_default(),
+            Spot::Status(i) => g
+                .status
+                .map(|p| {
+                    let n = if d.status.battery.is_some() { 3 } else { 2 };
+                    pill_slots(&p, d.scale, n).get(i as usize).copied().unwrap_or(p)
+                })
+                .unwrap_or_default(),
             Spot::Clock => g.clock,
         };
         let mut wr = RECT::default();
@@ -1921,7 +1941,8 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = ScreenToClient(hwnd, &mut pt);
             let spot = with(|d| spot_at(d, pt.x, pt.y)).flatten();
             let pill = with(|d| d.config.as_ref().is_none_or(|c| c.status_pill)).unwrap_or(true);
-            if spot == Some(Spot::Status) || (spot == Some(Spot::Tray) && !pill) {
+            let on_pill = matches!(spot, Some(Spot::Status(_)));
+            if on_pill || (spot == Some(Spot::Tray) && !pill) {
                 let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 status::change_volume(notches * 0.02);
                 update_status();
@@ -1930,7 +1951,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let _ = GetWindowRect(hwnd, &mut wr);
                 let cx = with(|d| {
                     let g = geometry(d);
-                    let r = if spot == Some(Spot::Status) { g.status.unwrap_or(g.tray) } else { g.tray };
+                    let r = if on_pill { g.status.unwrap_or(g.tray) } else { g.tray };
                     (r.left + r.right) / 2
                 })
                 .unwrap_or(0);
@@ -2052,9 +2073,9 @@ fn make_fonts(scale: f32) -> Fonts {
         logo: icon(26.0, crate::gfx::Weight::Fill),
         pill: icon(21.0, crate::gfx::Weight::Bold),
         label: font(12.5, 400, w!("Segoe UI")),
-        clock: font(13.0, 500, w!("Segoe UI")),
-        clock_time: font(13.5, 600, w!("Segoe UI")),
-        clock_date: font(11.5, 400, w!("Segoe UI")),
+        clock: font(14.0, 600, w!("Segoe UI")),
+        clock_time: font(15.0, 600, w!("Segoe UI")),
+        clock_date: font(12.5, 500, w!("Segoe UI")),
     }
 }
 
@@ -2225,29 +2246,29 @@ unsafe fn paint(hwnd: HWND) {
         draw_chevron(mem, g.tray, d.chevron, d.scale, if hot { ACCENT } else { TEXT });
         if let Some(pill) = g.status {
             let open = pill_open();
-            if d.hover == Some(Spot::Status) || open {
+            if matches!(d.hover, Some(Spot::Status(_))) || open {
                 hover_bg(pill);
             }
             let color = if open { ACCENT } else { TEXT };
             let st = &d.status;
-            let slot = |i: i32| {
-                let left = pill.left + px(PILL_PAD) + i * px(PILL_ICON);
-                RECT { left, top: pill.top, right: left + px(PILL_ICON), bottom: pill.bottom }
-            };
+            let n = if st.battery.is_some() { 3 } else { 2 };
+            let slots = pill_slots(&pill, s, n);
+            let size = 19.0 * s;
+            let mid = |r: &RECT| ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+            let (wx, wy) = mid(&slots[0]);
             match st.net {
                 Net::WiFi => {
                     let level = icons::wifi_level(st.signal.unwrap_or(100));
-                    text(mem, glyphs::WIFI_HIGH, slot(0), f.pill, UNLIT, DT_CENTER);
-                    text(mem, status::wifi_glyph(level), slot(0), f.pill, color, DT_CENTER);
+                    crate::sysicons::wifi(mem, wx, wy, size, Some(level), color, UNLIT);
                 }
-                Net::Wired => text(mem, glyphs::NETWORK, slot(0), f.pill, color, DT_CENTER),
-                Net::Offline => text(mem, glyphs::WIFI_SLASH, slot(0), f.pill, DIM, DT_CENTER),
+                Net::Wired => text(mem, glyphs::NETWORK, slots[0], f.pill, color, DT_CENTER),
+                Net::Offline => crate::sysicons::wifi(mem, wx, wy, size, None, color, UNLIT),
             }
-            text(mem, status::volume_glyph(st.volume, st.muted), slot(1), f.pill, color, DT_CENTER);
-            if let Some((pct, plugged)) = st.battery {
-                let low = !plugged && pct <= 15;
-                let c = if low { COLORREF(80 | (90 << 8) | (230 << 16)) } else { color };
-                text(mem, status::battery_glyph(pct, plugged), slot(2), f.pill, c, DT_CENTER);
+            let (vx, vy) = mid(&slots[1]);
+            crate::sysicons::speaker(mem, vx, vy, size, st.volume, st.muted, color, UNLIT);
+            if let (Some((pct, plugged)), Some(r)) = (st.battery, slots.get(2)) {
+                let (bx, by) = mid(r);
+                crate::sysicons::battery(mem, bx, by, size, pct, plugged, color, UNLIT);
             }
         }
         let calendar_open = flyouts::visible_kind() == Some(Kind::Calendar);
@@ -2260,11 +2281,11 @@ unsafe fn paint(hwnd: HWND) {
             text(mem, &status::clock_text(), g.clock, f.clock, clock_color, DT_CENTER);
         } else {
             let mid = (g.clock.top + g.clock.bottom) / 2;
-            let upper = RECT { top: mid - px(17.0), bottom: mid, ..g.clock };
-            let lower = RECT { top: mid, bottom: mid + px(16.0), ..g.clock };
+            let upper = RECT { top: mid - px(19.0), bottom: mid + px(1.0), ..g.clock };
+            let lower = RECT { top: mid + px(1.0), bottom: mid + px(18.0), ..g.clock };
             let (time_r, date_r) = if layout == ClockLayout::TimeOnTop { (upper, lower) } else { (lower, upper) };
             text(mem, &status::clock_time(), time_r, f.clock_time, clock_color, DT_CENTER);
-            text(mem, &status::short_date(), date_r, f.clock_date, if calendar_open { ACCENT } else { DIM }, DT_CENTER);
+            text(mem, &status::short_date(), date_r, f.clock_date, if calendar_open { ACCENT } else { DATE }, DT_CENTER);
         }
     });
 

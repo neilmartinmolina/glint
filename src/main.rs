@@ -12,6 +12,7 @@
 
 mod apps;
 mod brightness;
+mod bt;
 mod config;
 mod dock;
 mod flyouts;
@@ -36,6 +37,7 @@ mod recents;
 mod search;
 mod setup;
 mod status;
+mod sysicons;
 mod sysinfo;
 mod text;
 mod tray;

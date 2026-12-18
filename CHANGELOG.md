@@ -8,6 +8,17 @@
   separators. New Settings › Dock look: width (compact, comfortable, wide), space around icons
   (4–24 px), magnify on hover, smooth resizing, and the clock (time on top, date on top, or one
   line).
+- Wi-Fi, volume and battery in the dock (and in quick settings) are drawn as smooth shapes
+  instead of font icons, and show the live state: Wi-Fi signal bars, one speaker wave per 25% of
+  volume (a cross when muted), the battery's charge (red when low), and a plug while it's
+  plugged in. Each icon is centred in its spot and has its own label: the network and signal,
+  the volume, or the battery.
+- Quick settings' `>` on Wi-Fi and Bluetooth open pages inside the panel: nearby networks
+  (connect to a saved one, disconnect, an on/off switch, more settings) and paired Bluetooth
+  devices (connected first). The Wi-Fi tile shows the live signal.
+- The brightness slider sets the brightness (WMI wanted its timeout as a signed number; DDC/CI is
+  tried too when WMI refuses).
+- The clock is easier to read: a bigger, bolder time and a brighter date.
 - Magnify on hover: icons grow as the pointer passes over them, Mac style.
 - Smooth resizing: the dock animates its width as apps open and close, new icons grow in, and a
   dropped icon glides into its slot.
