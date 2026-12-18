@@ -19,6 +19,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::glyphs;
 use crate::search::{ACCENT, BG, DIM, LINE, ROW_SEL, TEXT};
 use crate::status::{self, Net};
 use crate::{text, util, wifi};
@@ -668,7 +669,7 @@ fn make_fonts(s: f32) -> Fonts {
         body: font(13.0, 400, w!("Segoe UI")),
         small: font(12.0, 400, w!("Segoe UI")),
         big: font(34.0, 300, w!("Segoe UI")),
-        icon: font(16.0, 400, w!("Segoe MDL2 Assets")),
+        icon: crate::gfx::icon_font(-((17.6 * s).round() as i32), false),
     }
 }
 
@@ -741,8 +742,8 @@ unsafe fn paint(hwnd: HWND) {
             text_at(mem, label, r, fonts.body, TEXT, DT_CENTER);
         };
 
-        icon_button(g.back, "\u{E72B}", Hit::Back);
-        icon_button(g.refresh, "\u{E72C}", Hit::Refresh);
+        icon_button(g.back, glyphs::ARROW_LEFT, Hit::Back);
+        icon_button(g.refresh, glyphs::ARROW_CLOCKWISE, Hit::Refresh);
         match f.kind {
             Kind::Sound => {
                 let st = status::read(false, None);
@@ -750,7 +751,7 @@ unsafe fn paint(hwnd: HWND) {
                 text_at(mem, f.device.as_deref().unwrap_or("No sound output"), sub_r, fonts.small, DIM, DT_LEFT);
                 let muted = st.muted || st.volume == Some(0.0);
                 round_fill(mem, g.mute, px(16.0), if hot(Hit::Mute) { HOT } else if muted { ROW_SEL } else { PANEL_BG });
-                text_at(mem, if muted { "\u{E74F}" } else { "\u{E767}" }, g.mute, fonts.icon, if muted { DIM } else { ACCENT }, DT_CENTER);
+                text_at(mem, if muted { glyphs::SPEAKER_SLASH } else { glyphs::SPEAKER_HIGH }, g.mute, fonts.icon, if muted { DIM } else { ACCENT }, DT_CENTER);
                 let v = st.volume.unwrap_or(0.0);
                 let ty = (g.track.top + g.track.bottom) / 2;
                 round_fill(mem, RECT { left: g.track.left, top: ty - px(2.0), right: g.track.right, bottom: ty + px(2.0) }, px(4.0), LINE);
@@ -825,14 +826,16 @@ unsafe fn paint(hwnd: HWND) {
                         round_fill(mem, *r, px(10.0), HOT);
                     }
                     let level = crate::icons::wifi_level(n.signal);
-                    crate::icons::draw_wifi(mem, r.left + px(20.0), (r.top + r.bottom) / 2 + px(6.0), s, level, if n.connected { ACCENT } else { TEXT }, LINE);
+                    let icon_r = RECT { left: r.left + px(6.0), right: r.left + px(34.0), ..*r };
+                    text_at(mem, glyphs::WIFI_HIGH, icon_r, fonts.icon, LINE, DT_CENTER);
+                    text_at(mem, crate::status::wifi_glyph(level), icon_r, fonts.icon, if n.connected { ACCENT } else { TEXT }, DT_CENTER);
                     let name_r = RECT { left: r.left + px(40.0), top: r.top, right: r.right - px(90.0), bottom: r.bottom };
                     text_at(mem, &n.ssid, name_r, fonts.body, TEXT, DT_LEFT);
                     let tag_r = RECT { left: r.right - px(90.0), top: r.top, right: r.right - px(10.0), bottom: r.bottom };
                     if n.connected {
                         text_at(mem, "Connected", tag_r, fonts.small, ACCENT, DT_RIGHT);
                     } else if n.secured {
-                        text_at(mem, "\u{E72E}", tag_r, fonts.icon, DIM, DT_RIGHT);
+                        text_at(mem, glyphs::LOCK, tag_r, fonts.icon, DIM, DT_RIGHT);
                     }
                 }
                 if let Some(d) = g.disconnect {
@@ -849,7 +852,7 @@ unsafe fn paint(hwnd: HWND) {
                 let (y, m) = f.month;
                 let (ty, tm, td) = status::today();
                 text_at(mem, &status::month_title(y, m), g.month_title, fonts.title, if hot(Hit::Today) { ACCENT } else { TEXT }, DT_LEFT);
-                for (r, h, glyph) in [(g.prev, Hit::Prev, "\u{E76B}"), (g.next, Hit::Next, "\u{E76C}")] {
+                for (r, h, glyph) in [(g.prev, Hit::Prev, glyphs::CARET_LEFT), (g.next, Hit::Next, glyphs::CARET_RIGHT)] {
                     if hot(h) {
                         round_fill(mem, r, px(10.0), HOT);
                     }

@@ -19,6 +19,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, 
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::glyphs;
 use crate::{apps, text};
 use crate::config::Config;
 use crate::util::{self, wide};
@@ -58,17 +59,17 @@ impl Item {
     /// A symbol for results without an icon of their own.
     fn glyph(&self) -> &'static str {
         match self.act {
-            Act::Url(_) | Act::Web(_) => "\u{E774}",
-            Act::Folder(_) => "\u{E8B7}",
-            Act::File(_) => "\u{E8A5}",
-            Act::Arrange => "\u{E71D}",
-            Act::Taskbar => "\u{E80F}",
-            Act::Settings => "\u{E713}",
-            Act::Quit => "\u{E8BB}",
-            Act::Lock => "\u{E72E}",
-            Act::Restart => "\u{E72C}",
-            Act::SignOut | Act::ShutDown => "\u{E7E8}",
-            _ => "\u{E71D}",
+            Act::Url(_) | Act::Web(_) => glyphs::GLOBE,
+            Act::Folder(_) => glyphs::FOLDER,
+            Act::File(_) => glyphs::FILE,
+            Act::Arrange => glyphs::SQUARES_FOUR,
+            Act::Taskbar => glyphs::HOUSE,
+            Act::Settings => glyphs::GEAR_SIX,
+            Act::Quit => glyphs::X,
+            Act::Lock => glyphs::LOCK,
+            Act::Restart => glyphs::ARROW_CLOCKWISE,
+            Act::SignOut | Act::ShutDown => glyphs::POWER,
+            _ => glyphs::SQUARES_FOUR,
         }
     }
 }
@@ -337,7 +338,7 @@ fn make_fonts(scale: f32) -> Fonts {
         input: font(22.0, 400, w!("Segoe UI")),
         row: font(16.0, 400, w!("Segoe UI")),
         small: font(13.0, 400, w!("Segoe UI")),
-        icon: font(18.0, 400, w!("Segoe MDL2 Assets")),
+        icon: crate::gfx::icon_font(-((19.8 * scale).round() as i32), false),
     }
 }
 
@@ -768,7 +769,7 @@ unsafe fn paint(hwnd: HWND) {
         let Some(f) = p.fonts.as_ref() else { return };
         let s = p.scale;
         let px = |v: f32| (v * s).round() as i32;
-        text(mem, "\u{E721}", RECT { left: px(20.0), top: 0, right: px(50.0), bottom: px(INPUT_H) }, f.icon, DIM, DT_LEFT);
+        text(mem, glyphs::MAGNIFYING_GLASS, RECT { left: px(20.0), top: 0, right: px(50.0), bottom: px(INPUT_H) }, f.icon, DIM, DT_LEFT);
         if p.items.is_empty() {
             return;
         }

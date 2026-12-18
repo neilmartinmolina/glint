@@ -23,6 +23,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::glyphs;
 use crate::flyouts::{self, Kind};
 use crate::search::{ACCENT, BG, DIM, LINE, ROW_SEL, TEXT};
 use crate::status::Net;
@@ -781,7 +782,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let font = |h: f32, weight: i32, face: PCWSTR| {
                 CreateFontW(-px(h), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, crate::gfx::pick_face(face, -px(h)))
             };
-            let glyph_font = font(17.0, 400, w!("Segoe MDL2 Assets"));
+            let glyph_font = crate::gfx::icon_font(-px(18.7), false);
             let label_font = font(12.0, 400, w!("Segoe UI"));
             SetBkMode(mem, TRANSPARENT);
             let draw = |s: &str, mut r: RECT, f: HFONT, color: COLORREF| {
@@ -799,19 +800,18 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     Kind::Network => {
                         let label = match (st.net, &ssid) {
                             (Net::Wired, _) => {
-                                draw("\u{E839}", glyph_r, glyph_font, ACCENT);
+                                draw(glyphs::NETWORK, glyph_r, glyph_font, ACCENT);
                                 "Wired".to_string()
                             }
                             (_, Some(name)) => {
                                 // The live signal, as Windows would show it.
                                 let level = crate::icons::wifi_level(signal);
-                                let cx = (glyph_r.left + glyph_r.right) / 2;
-                                crate::icons::draw_wifi(mem, cx, glyph_r.bottom - px(5.0), scale, level, ACCENT, LINE);
+                                draw(glyphs::WIFI_HIGH, glyph_r, glyph_font, LINE);
+                                draw(crate::status::wifi_glyph(level), glyph_r, glyph_font, ACCENT);
                                 name.clone()
                             }
                             _ => {
-                                let cx = (glyph_r.left + glyph_r.right) / 2;
-                                crate::icons::draw_wifi(mem, cx, glyph_r.bottom - px(5.0), scale, 0, ACCENT, DIM);
+                                draw(glyphs::WIFI_SLASH, glyph_r, glyph_font, DIM);
                                 "Not connected".into()
                             }
                         };
@@ -819,7 +819,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                     Kind::Sound => {
                         let muted = st.muted || st.volume == Some(0.0);
-                        draw(if muted { "\u{E74F}" } else { "\u{E767}" }, glyph_r, glyph_font, if muted { DIM } else { ACCENT });
+                        draw(crate::status::volume_glyph(st.volume, st.muted), glyph_r, glyph_font, if muted { DIM } else { ACCENT });
                         let label = match st.volume {
                             Some(_) if muted => "Muted".to_string(),
                             Some(v) => format!("{}%", (v * 100.0).round() as i32),
@@ -829,20 +829,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                     Kind::Battery => {
                         if let Some((pct, plugged)) = st.battery {
-                            // A small battery drawing.
-                            let bw = px(20.0);
-                            let bh = px(10.0);
-                            let cx = (r.left + r.right) / 2;
-                            let cy = (glyph_r.top + glyph_r.bottom) / 2;
-                            let (bx, by) = (cx - bw / 2 - px(1.0), cy - bh / 2);
-                            let color = if plugged { ACCENT } else { TEXT };
-                            let line = px(1.0).max(1);
-                            solid(mem, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, color);
-                            solid(mem, RECT { left: bx + line, top: by + line, right: bx + bw - line, bottom: by + bh - line }, ROW_SEL);
-                            solid(mem, RECT { left: bx + bw, top: by + bh / 4, right: bx + bw + px(2.0), bottom: by + bh - bh / 4 }, color);
-                            let inner = bw - 4 * line;
-                            let filled = (inner as f32 * pct as f32 / 100.0).round() as i32;
-                            solid(mem, RECT { left: bx + 2 * line, top: by + 2 * line, right: bx + 2 * line + filled, bottom: by + bh - 2 * line }, color);
+                            draw(crate::status::battery_glyph(pct, plugged), glyph_r, glyph_font, if plugged { ACCENT } else { TEXT });
                             draw(&format!("{pct}%"), label_r, label_font, if plugged { ACCENT } else { TEXT });
                         }
                     }

@@ -165,20 +165,3 @@ pub fn wifi_level(quality: u32) -> u32 {
     }
 }
 
-/// The Wi-Fi fan: a dot and three arcs, `level` (0–4) of them lit.
-/// (`cx`, `bottom`) is the dot's center.
-pub unsafe fn draw_wifi(dc: HDC, cx: i32, bottom: i32, scale: f32, level: u32, on: windows::Win32::Foundation::COLORREF, off: windows::Win32::Foundation::COLORREF) {
-    let width = (2.0 * scale).max(1.2);
-    let (x, y) = (cx as f32, bottom as f32);
-    for i in 0..3u32 {
-        let r = (5.0 + 4.5 * i as f32) * scale;
-        // From 45° left of straight up to 45° right of it.
-        crate::gfx::arc(dc, x, y, r, 225.0, 90.0, width, if level >= i + 2 { on } else { off });
-    }
-    let dot = (1.9 * scale).max(1.0);
-    crate::gfx::ellipse(
-        dc,
-        RECT { left: (x - dot).round() as i32, top: (y - dot).round() as i32, right: (x + dot).round() as i32, bottom: (y + dot).round() as i32 },
-        if level >= 1 { on } else { off },
-    );
-}

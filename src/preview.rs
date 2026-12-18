@@ -17,6 +17,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::glyphs;
 use crate::search::{BG, DIM, LINE, ROW_SEL, TEXT};
 
 const T_SHOW: usize = 1;
@@ -412,7 +413,7 @@ unsafe fn paint(hwnd: HWND) {
         CreateFontW(-px(h), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, crate::gfx::pick_face(face, -px(h)))
     };
     let title_f = font(12.5, w!("Segoe UI"));
-    let glyph_f = font(10.0, w!("Segoe Fluent Icons"));
+    let glyph_f = crate::gfx::icon_font(-px(11.0), false);
     let big_glyph = font(11.5, w!("Segoe UI"));
     let text = |s: &str, mut r: RECT, f: HFONT, color: COLORREF, flags: DRAW_TEXT_FORMAT| {
         SelectObject(mem, f.into());
@@ -448,7 +449,7 @@ unsafe fn paint(hwnd: HWND) {
             if close_hot {
                 crate::gfx::round_rect(mem, close, px(8.0), COLORREF(232 | (17 << 8) | (35 << 16)));
             }
-            text("\u{E8BB}", close, glyph_f, TEXT, DT_CENTER);
+            text(glyphs::X, close, glyph_f, TEXT, DT_CENTER);
         }
         // Where the live picture goes; minimized windows get their icon.
         if thumbs.get(i).copied().flatten().is_none() {

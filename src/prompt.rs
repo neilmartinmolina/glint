@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::glyphs;
 use crate::search::{ACCENT, BG, DIM, LINE, ROW_SEL, TEXT};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -203,7 +204,7 @@ unsafe fn paint(hwnd: HWND) {
         let font = |h: f32, weight: i32, face: PCWSTR| {
             CreateFontW(-px(h), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, crate::gfx::pick_face(face, -px(h)))
         };
-        let (title_f, body_f, btn_f, glyph_f) = (font(15.0, 600, w!("Segoe UI")), font(13.0, 400, w!("Segoe UI")), font(13.0, 600, w!("Segoe UI")), font(18.0, 400, w!("Segoe Fluent Icons")));
+        let (title_f, body_f, btn_f, glyph_f) = (font(15.0, 600, w!("Segoe UI")), font(13.0, 400, w!("Segoe UI")), font(13.0, 600, w!("Segoe UI")), crate::gfx::icon_font(-px(19.8), false));
         let text = |s: &str, mut r: RECT, f: HFONT, color: COLORREF, flags: DRAW_TEXT_FORMAT| {
             SelectObject(mem, f.into());
             SetTextColor(mem, color);
@@ -212,7 +213,7 @@ unsafe fn paint(hwnd: HWND) {
         };
         let pad = px(18.0);
         // An accent "download done" mark, the title and the explanation.
-        text("\u{E896}", RECT { left: pad, top: pad, right: pad + px(26.0), bottom: pad + px(24.0) }, glyph_f, ACCENT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        text(glyphs::DOWNLOAD_SIMPLE, RECT { left: pad, top: pad, right: pad + px(26.0), bottom: pad + px(24.0) }, glyph_f, ACCENT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         text(&title, RECT { left: pad + px(32.0), top: pad, right: rc.right - pad, bottom: pad + px(24.0) }, title_f, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         text(&body, RECT { left: pad, top: pad + px(34.0), right: rc.right - pad, bottom: rc.bottom - pad - px(46.0) }, body_f, DIM, DT_LEFT | DT_WORDBREAK);
         let (now, later) = buttons(scale);

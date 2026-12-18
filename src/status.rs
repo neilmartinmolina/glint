@@ -229,6 +229,41 @@ pub fn read(check_network: bool, last: Option<&Status>) -> Status {
     Status { volume, muted, net, battery, signal, saver }
 }
 
+/// The speaker glyph for a volume level.
+pub fn volume_glyph(volume: Option<f32>, muted: bool) -> &'static str {
+    match volume {
+        None => crate::glyphs::SPEAKER_SLASH,
+        Some(_) if muted => crate::glyphs::SPEAKER_SLASH,
+        Some(v) if v < 0.01 => crate::glyphs::SPEAKER_SLASH,
+        Some(v) if v < 0.2 => crate::glyphs::SPEAKER_NONE,
+        Some(v) if v < 0.6 => crate::glyphs::SPEAKER_LOW,
+        _ => crate::glyphs::SPEAKER_HIGH,
+    }
+}
+
+/// The Wi-Fi glyph lit for `level` (0–4, `icons::wifi_level`). Draw it over
+/// `glyphs::WIFI_HIGH` in a dim colour to show the unlit bars, as Windows does.
+pub fn wifi_glyph(level: u32) -> &'static str {
+    match level {
+        0 | 1 => crate::glyphs::WIFI_NONE,
+        2 => crate::glyphs::WIFI_LOW,
+        3 => crate::glyphs::WIFI_MEDIUM,
+        _ => crate::glyphs::WIFI_HIGH,
+    }
+}
+
+/// The battery glyph for a charge, or the plug-in one while charging.
+pub fn battery_glyph(percent: u8, plugged: bool) -> &'static str {
+    match percent {
+        _ if plugged && percent < 100 => crate::glyphs::BATTERY_CHARGING,
+        90.. => crate::glyphs::BATTERY_FULL,
+        60..=89 => crate::glyphs::BATTERY_HIGH,
+        30..=59 => crate::glyphs::BATTERY_MEDIUM,
+        10..=29 => crate::glyphs::BATTERY_LOW,
+        _ => crate::glyphs::BATTERY_EMPTY,
+    }
+}
+
 /// Nudges the volume by `delta` (0.0–1.0 scale), unmuting.
 pub fn change_volume(delta: f32) {
     if let Some(e) = endpoint() {

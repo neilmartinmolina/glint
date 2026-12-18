@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::glyphs;
 use crate::config::Config;
 use crate::icons::{self, Icon};
 use crate::media::{self, Command, Now};
@@ -75,6 +76,7 @@ struct Fonts {
     body: HFONT,
     small: HFONT,
     icon: HFONT,
+    icon_fill: HFONT,
 }
 
 struct Widgets {
@@ -401,7 +403,8 @@ fn make_fonts(s: f32) -> Fonts {
         title: font(14.0, 600, w!("Segoe UI")),
         body: font(13.0, 400, w!("Segoe UI")),
         small: font(12.0, 400, w!("Segoe UI")),
-        icon: font(15.0, 400, w!("Segoe MDL2 Assets")),
+        icon: crate::gfx::icon_font(-((16.5 * s).round() as i32), false),
+        icon_fill: crate::gfx::icon_font(-((16.5 * s).round() as i32), true),
     }
 }
 
@@ -523,7 +526,7 @@ unsafe fn paint(hwnd: HWND) {
     if need {
         let f = make_fonts(s);
         if let Some(Some((_, old))) = with(|w| w.fonts.replace((s, f))) {
-            for h in [old.huge, old.big, old.title, old.body, old.small, old.icon] {
+            for h in [old.huge, old.big, old.title, old.body, old.small, old.icon, old.icon_fill] {
                 let _ = DeleteObject(h.into());
             }
         }
@@ -643,7 +646,7 @@ unsafe fn paint(hwnd: HWND) {
                     (Some(_), Some(c)) => icons::draw_rounded(mem, c.bmp, c.size, art, px(12.0), BG),
                     _ => {
                         round_fill(mem, art, px(12.0), ROW_SEL);
-                        text(mem, "\u{E8D6}", art, f.icon, ACCENT, DT_CENTER);
+                        text(mem, glyphs::MUSIC_NOTE, art, f.icon, ACCENT, DT_CENTER);
                     }
                 }
                 let tx = RECT { left: art.right + px(12.0), top: inner.top, right: inner.right, bottom: inner.top + px(20.0) };
@@ -653,9 +656,9 @@ unsafe fn paint(hwnd: HWND) {
                         text(mem, title, tx, f.title, TEXT, DT_LEFT);
                         text(mem, &n.artist, RECT { top: tx.bottom, bottom: tx.bottom + px(18.0), ..tx }, f.small, DIM, DT_LEFT);
                         let b = media_buttons(s);
-                        for (r, g) in b.iter().zip(["\u{E892}", if n.playing { "\u{E769}" } else { "\u{E768}" }, "\u{E893}"]) {
+                        for (r, g) in b.iter().zip([glyphs::SKIP_BACK, if n.playing { glyphs::PAUSE } else { glyphs::PLAY }, glyphs::SKIP_FORWARD]) {
                             round_fill(mem, *r, px(10.0), ROW_SEL);
-                            text(mem, g, *r, f.icon, TEXT, DT_CENTER);
+                            text(mem, g, *r, f.icon_fill, TEXT, DT_CENTER);
                         }
                     }
                     None => {

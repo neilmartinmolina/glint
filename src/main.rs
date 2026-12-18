@@ -15,6 +15,7 @@ mod config;
 mod dock;
 mod flyouts;
 mod gfx;
+mod glyphs;
 mod guard;
 mod icons;
 mod identity;

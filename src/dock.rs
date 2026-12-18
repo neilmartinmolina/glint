@@ -22,6 +22,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::glyphs;
 use crate::config::Config;
 use crate::icons::{self, Icon};
 use crate::media::{self, Command, Now};
@@ -123,6 +124,8 @@ struct Fonts {
     title: HFONT,
     small: HFONT,
     icon: HFONT,
+    icon_fill: HFONT,
+    logo: HFONT,
     label: HFONT,
     clock: HFONT,
 }
@@ -726,7 +729,7 @@ pub fn refresh() {
             d.art = None;
             d.art_bytes = None;
             if let Some(old) = d.fonts.take() {
-                for f in [old.title, old.small, old.icon, old.label, old.clock] {
+                for f in [old.title, old.small, old.icon, old.icon_fill, old.logo, old.label, old.clock] {
                     unsafe {
                         let _ = DeleteObject(f.into());
                     }
@@ -1729,7 +1732,9 @@ fn make_fonts(scale: f32) -> Fonts {
     Fonts {
         title: font(12.5, 600, w!("Segoe UI")),
         small: font(11.0, 400, w!("Segoe UI")),
-        icon: font(13.0, 400, w!("Segoe MDL2 Assets")),
+        icon: crate::gfx::icon_font(-((14.3 * scale).round() as i32), false),
+        icon_fill: crate::gfx::icon_font(-((14.3 * scale).round() as i32), true),
+        logo: crate::gfx::icon_font(-((20.0 * scale).round() as i32), true),
         label: font(12.5, 400, w!("Segoe UI")),
         clock: font(12.5, 500, w!("Segoe UI")),
     }
@@ -1752,18 +1757,6 @@ unsafe fn text(dc: HDC, s: &str, mut r: RECT, font: HFONT, color: COLORREF, flag
     crate::util::draw_text(dc, &mut w, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
-/// The Windows logo: four squares.
-unsafe fn windows_logo(dc: HDC, cx: i32, cy: i32, scale: f32, color: COLORREF) {
-    let q = (6.5 * scale).round() as i32;
-    let gap = (1.5 * scale).round().max(1.0) as i32;
-    let left = cx - q - gap / 2 - gap % 2;
-    let top = cy - q - gap / 2 - gap % 2;
-    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-        let x = left + dx * (q + gap);
-        let y = top + dy * (q + gap);
-        fill(dc, RECT { left: x, top: y, right: x + q, bottom: y + q }, color);
-    }
-}
 
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
@@ -1796,13 +1789,7 @@ unsafe fn paint(hwnd: HWND) {
         if start_hot {
             hover_bg(g.start);
         }
-        windows_logo(
-            mem,
-            (g.start.left + g.start.right) / 2,
-            (g.start.top + g.start.bottom) / 2,
-            s,
-            if start_hot { ACCENT } else { TEXT },
-        );
+        text(mem, glyphs::WINDOWS_LOGO, g.start, f.logo, if start_hot { ACCENT } else { TEXT }, DT_CENTER);
 
         for x in &g.seps {
             fill(mem, RECT { left: *x, top: px(13.0), right: *x + px(1.0).max(1), bottom: h - px(13.0) }, LINE);
@@ -1870,7 +1857,7 @@ unsafe fn paint(hwnd: HWND) {
                 Some(a) => icons::draw_rounded(mem, a.bmp, a.size, art_r, px(8.0), if d.hover == Some(Spot::Art) { ROW_SEL } else { BG }),
                 None => {
                     round_fill(mem, art_r, px(8.0), ROW_SEL);
-                    text(mem, "\u{E8D6}", art_r, f.icon, ACCENT, DT_CENTER);
+                    text(mem, glyphs::MUSIC_NOTE, art_r, f.icon, ACCENT, DT_CENTER);
                 }
             }
             let mid = (text_r.top + text_r.bottom) / 2;
@@ -1879,9 +1866,9 @@ unsafe fn paint(hwnd: HWND) {
             let sub = if now.artist.is_empty() { app_label(&now.app_id) } else { now.artist.clone() };
             text(mem, &sub, RECT { top: mid + px(1.0), bottom: mid + px(16.0), ..text_r }, f.small, DIM, DT_LEFT);
             let buttons = [
-                (g.prev, Spot::Prev, "\u{E892}"),
-                (g.play, Spot::Play, if now.playing { "\u{E769}" } else { "\u{E768}" }),
-                (g.next, Spot::Next, "\u{E893}"),
+                (g.prev, Spot::Prev, glyphs::SKIP_BACK),
+                (g.play, Spot::Play, if now.playing { glyphs::PAUSE } else { glyphs::PLAY }),
+                (g.next, Spot::Next, glyphs::SKIP_FORWARD),
             ];
             for (r, spot, glyph) in buttons {
                 if let Some(r) = r {
@@ -1889,7 +1876,7 @@ unsafe fn paint(hwnd: HWND) {
                     if hot {
                         hover_bg(r);
                     }
-                    text(mem, glyph, r, f.icon, if hot { ACCENT } else { TEXT }, DT_CENTER);
+                    text(mem, glyph, r, f.icon_fill, if hot { ACCENT } else { TEXT }, DT_CENTER);
                 }
             }
         }

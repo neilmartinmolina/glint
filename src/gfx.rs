@@ -16,12 +16,55 @@ use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
 
-/// Starts GDI+ once, at Glint's start.
+/// Starts GDI+ once, at Glint's start, and loads Glint's icon fonts.
 pub fn startup() {
     let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
     let mut token = 0usize;
     unsafe {
         let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+    }
+    load_icon_fonts();
+}
+
+// Phosphor's icons (MIT), cut down to the glyphs in glyphs.rs.
+static PHOSPHOR: &[u8] = include_bytes!("../assets/phosphor.ttf");
+static PHOSPHOR_FILL: &[u8] = include_bytes!("../assets/phosphor-fill.ttf");
+
+/// Adds the icon fonts for Glint alone: nothing is installed, and they go
+/// away with the process.
+fn load_icon_fonts() {
+    for data in [PHOSPHOR, PHOSPHOR_FILL] {
+        let mut n = 0u32;
+        let h = unsafe { AddFontMemResourceEx(data.as_ptr().cast(), data.len() as u32, None, &mut n) };
+        if h.is_invalid() || n == 0 {
+            crate::util::log("couldn't load the icon font");
+        }
+    }
+}
+
+/// Phosphor at `height` pixels (CreateFont's height: negative for the
+/// glyph's em size), regular or filled. The caller owns the font. Made
+/// directly, not through `pick_face`: fonts added from memory can't be
+/// enumerated, so the installed-face check would miss them.
+pub fn icon_font(height: i32, filled: bool) -> HFONT {
+    let face = if filled { w!("Phosphor-Fill") } else { w!("Phosphor") };
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            face,
+        )
     }
 }
 
@@ -191,14 +234,6 @@ pub unsafe fn lines_f(dc: HDC, pts: &[(f32, f32)], width: f32, color: COLORREF) 
     let _ = GdipDeletePen(pen);
 }
 
-/// An arc of the circle around (cx, cy) with radius `r`; angles in degrees,
-/// clockwise from 3 o'clock.
-pub unsafe fn arc(dc: HDC, cx: f32, cy: f32, r: f32, start: f32, sweep: f32, width: f32, color: COLORREF) {
-    let Some(s) = Surface::new(dc) else { return };
-    let pen = s.pen(color, width);
-    let _ = GdipDrawArc(s.g, pen, cx - r, cy - r, 2.0 * r, 2.0 * r, start, sweep);
-    let _ = GdipDeletePen(pen);
-}
 
 /// A filled polygon.
 pub unsafe fn polygon(dc: HDC, pts: &[(f32, f32)], color: COLORREF) {
