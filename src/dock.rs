@@ -179,10 +179,19 @@ pub fn reserve(size: f32) -> i32 {
 }
 
 pub fn set_config(cfg: Config) {
-    with(|d| {
+    let same = with(|d| {
+        // Nothing the dock shows changed, and the pinned apps are already
+        // in this order (a drop it has drawn already): no rebuild.
+        let pins = d.items.iter().filter(|i| i.pinned).map(|i| i.pin_value.to_lowercase());
+        let same = d.config.as_ref().is_some_and(|old| old.same_dock(&cfg))
+            && pins.eq(cfg.pinned.iter().map(|p| p.to_lowercase()));
         d.config = Some(cfg);
-    });
-    refresh();
+        same
+    })
+    .unwrap_or(false);
+    if !same {
+        refresh();
+    }
 }
 
 pub fn create(hinst: HINSTANCE) {
@@ -1187,9 +1196,10 @@ fn drag_order(d: &Dock, g: &Geometry) -> Option<Vec<Option<usize>>> {
 }
 
 fn finish_drag(drag: Drag) {
-    let Some((items, target, remove, cfg)) = with(|d| {
+    let t0 = Instant::now();
+    let Some((items, target, remove, cfg, hwnd)) = with(|d| {
         let g = geometry(d);
-        (d.items.clone(), drop_index(d, &g, drag.x), removing(d, &drag), d.config.clone())
+        (d.items.clone(), drop_index(d, &g, drag.x), removing(d, &drag), d.config.clone(), d.hwnd)
     }) else {
         return;
     };
@@ -1201,21 +1211,33 @@ fn finish_drag(drag: Drag) {
     let mut order: Vec<AppItem> = items.iter().enumerate().filter(|(j, _)| *j != drag.index).map(|(_, i)| i.clone()).collect();
     let target = target.min(order.len());
     let pinned_others = order.iter().filter(|i| i.pinned).count();
-    order.insert(target, moved.clone());
     // Dropped among the pinned apps: it's kept in the dock from now on.
-    if moved.pinned || target <= pinned_others {
-        let list: Vec<String> = order
-            .iter()
-            .filter(|i| i.pinned || i.key == moved.key)
-            .map(|i| if i.pinned { i.pin_value.clone() } else { pin_name(&cfg, &i.pin_value) })
-            .collect();
-        if list != cfg.pinned {
-            crate::save_setting("pinned", &list.join(" | "));
-        }
-    } else {
-        with(|d| d.running_order = order.iter().filter(|i| !i.pinned).map(|i| i.key.clone()).collect());
-        refresh();
+    let pin = moved.pinned || target <= pinned_others;
+    let mut moved = moved;
+    if pin && !moved.pinned {
+        moved.pinned = true;
+        moved.pin_value = pin_name(&cfg, &moved.pin_value);
     }
+    // Pinned apps stay ahead of the running ones.
+    let target = if moved.pinned { target.min(pinned_others) } else { target };
+    order.insert(target, moved);
+    let list: Vec<String> = order.iter().filter(|i| i.pinned).map(|i| i.pin_value.clone()).collect();
+    // Show the new order first, so the drop looks instant whatever follows.
+    with(|d| {
+        d.running_order = order.iter().filter(|i| !i.pinned).map(|i| i.key.clone()).collect();
+        d.items = order;
+    });
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+    }
+    let shown = t0.elapsed();
+    if pin && list != cfg.pinned {
+        // Quiet save: the dock sees its pinned apps already match and
+        // doesn't rebuild.
+        crate::save_setting("pinned", &list.join(" | "));
+    }
+    util::log(&format!("drop: drawn in {} ms, saved in {} ms", shown.as_millis(), t0.elapsed().as_millis()));
 }
 
 // --- Hover label ---------------------------------------------------------

@@ -32,7 +32,7 @@ pub struct Hotkey {
     pub text: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub dungaw: Option<PathBuf>,
     pub pane: Option<PathBuf>,
@@ -53,6 +53,8 @@ pub struct Config {
     pub dock_media: bool,
     /// Live window previews when hovering an open app in the dock.
     pub previews: bool,
+    /// Wi-Fi, sound and battery in their own pill next to the ^.
+    pub status_pill: bool,
     /// Open the start menu ("Get Started") when Glint starts.
     pub start_menu_on_launch: bool,
     /// Minimize other windows when Glint starts (the switch to Glint).
@@ -117,6 +119,8 @@ dock_autohide = true
 dock_media = true
 # Live previews of an app's windows when you hover it in the dock.
 previews = true
+# Wi-Fi, sound and battery next to the ^ (off: inside the ^ popup).
+status_pill = true
 # Open the start menu, with your recents, when Glint starts.
 start_menu_on_launch = true
 
@@ -184,136 +188,9 @@ pub fn parse(text: &str) -> Config {
         };
         let key = key.trim().to_ascii_lowercase();
         let value = value.trim().trim_matches('"').to_string();
-        let ok = match key.as_str() {
-            "dungaw" => {
-                c.dungaw = app_path(&value, find_dungaw);
-                c.dungaw.is_some() || value.eq_ignore_ascii_case("auto")
-            }
-            "pane" => {
-                c.pane = app_path(&value, find_pane);
-                c.pane.is_some() || value.eq_ignore_ascii_case("auto")
-            }
-            "layout" => {
-                let l = match value.to_ascii_lowercase().as_str() {
-                    "split" => Some(Layout::Split),
-                    "dungaw" => Some(Layout::Dungaw),
-                    "pane" => Some(Layout::Pane),
-                    "none" | "off" => Some(Layout::None),
-                    _ => None,
-                };
-                l.map(|l| c.layout = l).is_some()
-            }
-            "pane_width" => match value.trim_end_matches('%').parse::<u32>() {
-                Ok(v) if (15..=85).contains(&v) => {
-                    c.pane_width = v;
-                    true
-                }
-                _ => false,
-            },
-            "gap" => match value.trim_end_matches("px").parse::<i32>() {
-                Ok(v) if (0..=64).contains(&v) => {
-                    c.gap = v;
-                    true
-                }
-                _ => false,
-            },
-            // hide_taskbar was v0.1's name for it.
-            "takeover" | "hide_taskbar" => boolean(&value).map(|v| c.takeover = v).is_some(),
-            "windows_key" => match value.to_ascii_lowercase().as_str() {
-                "glint" => {
-                    c.windows_key_glint = true;
-                    true
-                }
-                "windows" => {
-                    c.windows_key_glint = false;
-                    true
-                }
-                _ => false,
-            },
-            "dock_size" => {
-                let v = match value.to_ascii_lowercase().as_str() {
-                    "small" => Some(0.85),
-                    "medium" => Some(1.0),
-                    "large" => Some(1.25),
-                    _ => None,
-                };
-                v.map(|v| c.dock_size = v).is_some()
-            }
-            "dock_autohide" => boolean(&value).map(|v| c.dock_autohide = v).is_some(),
-            "minimize_on_start" => boolean(&value).map(|v| c.minimize_on_start = v).is_some(),
-            "close_widget_apps" => boolean(&value).map(|v| c.close_widget_apps = v).is_some(),
-            "check_updates" => boolean(&value).map(|v| c.check_updates = v).is_some(),
-            "close_on_start" => {
-                c.close_on_start = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-                true
-            }
-            "widgets" => boolean(&value).map(|v| c.widgets = v).is_some(),
-            "widget_clock" => boolean(&value).map(|v| c.widget_clock = v).is_some(),
-            "widget_weather" => boolean(&value).map(|v| c.widget_weather = v).is_some(),
-            "widget_system" => boolean(&value).map(|v| c.widget_system = v).is_some(),
-            "widget_media" => boolean(&value).map(|v| c.widget_media = v).is_some(),
-            k if k.starts_with("widget_pos_") => {
-                let name = k.trim_start_matches("widget_pos_").to_string();
-                c.widget_pos.retain(|(n, _)| *n != name);
-                if value.is_empty() || value.eq_ignore_ascii_case("auto") {
-                    true
-                } else {
-                    let parts: Vec<Option<i32>> = value.split(',').map(|p| p.trim().parse().ok()).collect();
-                    match parts.as_slice() {
-                        [Some(x), Some(y)] => {
-                            c.widget_pos.push((name, (*x, *y)));
-                            true
-                        }
-                        _ => false,
-                    }
-                }
-            }
-            "weather_city" => {
-                c.weather_city = value.clone();
-                true
-            }
-            "weather_units" => match value.to_ascii_lowercase().as_str() {
-                "c" | "celsius" => {
-                    c.weather_fahrenheit = false;
-                    true
-                }
-                "f" | "fahrenheit" => {
-                    c.weather_fahrenheit = true;
-                    true
-                }
-                _ => false,
-            },
-            "dock_media" => boolean(&value).map(|v| c.dock_media = v).is_some(),
-            "previews" => boolean(&value).map(|v| c.previews = v).is_some(),
-            "start_menu_on_launch" => boolean(&value).map(|v| c.start_menu_on_launch = v).is_some(),
-            "pinned" => {
-                c.pinned = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-                true
-            }
-            "start_at_login" => boolean(&value).map(|v| c.start_at_login = v).is_some(),
-            "fast_startup" => boolean(&value).map(|v| c.fast_startup = v).is_some(),
-            "search_url" => {
-                let ok = value.starts_with("http") && value.contains("{q}");
-                if ok {
-                    c.search_url = value.clone();
-                }
-                ok
-            }
-            "hotkey_search" | "hotkey_arrange" | "hotkey_taskbar" => {
-                let off = value.is_empty() || value.eq_ignore_ascii_case("none");
-                let hk = if off { None } else { parse_hotkey(&value) };
-                if off || hk.is_some() {
-                    match key.as_str() {
-                        "hotkey_search" => c.hotkey_search = hk,
-                        "hotkey_arrange" => c.hotkey_arrange = hk,
-                        _ => c.hotkey_taskbar = hk,
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => {
+        let ok = match set(&mut c, &key, &value) {
+            Some(ok) => ok,
+            None => {
                 c.problems.push(format!("line {}: unknown setting {key}", n + 1));
                 true
             }
@@ -323,6 +200,184 @@ pub fn parse(text: &str) -> Config {
         }
     }
     c
+}
+
+/// Applies one `key = value` setting to `c`. Returns whether the value was
+/// usable, or None for a key Glint doesn't know. `key` is lowercase.
+pub fn set(c: &mut Config, key: &str, value: &str) -> Option<bool> {
+    let value = value.trim().trim_matches('"').to_string();
+    let ok = match key {
+        "dungaw" => {
+            c.dungaw = app_path(&value, find_dungaw);
+            c.dungaw.is_some() || value.eq_ignore_ascii_case("auto")
+        }
+        "pane" => {
+            c.pane = app_path(&value, find_pane);
+            c.pane.is_some() || value.eq_ignore_ascii_case("auto")
+        }
+        "layout" => {
+            let l = match value.to_ascii_lowercase().as_str() {
+                "split" => Some(Layout::Split),
+                "dungaw" => Some(Layout::Dungaw),
+                "pane" => Some(Layout::Pane),
+                "none" | "off" => Some(Layout::None),
+                _ => None,
+            };
+            l.map(|l| c.layout = l).is_some()
+        }
+        "pane_width" => match value.trim_end_matches('%').parse::<u32>() {
+            Ok(v) if (15..=85).contains(&v) => {
+                c.pane_width = v;
+                true
+            }
+            _ => false,
+        },
+        "gap" => match value.trim_end_matches("px").parse::<i32>() {
+            Ok(v) if (0..=64).contains(&v) => {
+                c.gap = v;
+                true
+            }
+            _ => false,
+        },
+        // hide_taskbar was v0.1's name for it.
+        "takeover" | "hide_taskbar" => boolean(&value).map(|v| c.takeover = v).is_some(),
+        "windows_key" => match value.to_ascii_lowercase().as_str() {
+            "glint" => {
+                c.windows_key_glint = true;
+                true
+            }
+            "windows" => {
+                c.windows_key_glint = false;
+                true
+            }
+            _ => false,
+        },
+        "dock_size" => {
+            let v = match value.to_ascii_lowercase().as_str() {
+                "small" => Some(0.85),
+                "medium" => Some(1.0),
+                "large" => Some(1.25),
+                _ => None,
+            };
+            v.map(|v| c.dock_size = v).is_some()
+        }
+        "dock_autohide" => boolean(&value).map(|v| c.dock_autohide = v).is_some(),
+        "minimize_on_start" => boolean(&value).map(|v| c.minimize_on_start = v).is_some(),
+        "close_widget_apps" => boolean(&value).map(|v| c.close_widget_apps = v).is_some(),
+        "check_updates" => boolean(&value).map(|v| c.check_updates = v).is_some(),
+        "close_on_start" => {
+            c.close_on_start = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+            true
+        }
+        "widgets" => boolean(&value).map(|v| c.widgets = v).is_some(),
+        "widget_clock" => boolean(&value).map(|v| c.widget_clock = v).is_some(),
+        "widget_weather" => boolean(&value).map(|v| c.widget_weather = v).is_some(),
+        "widget_system" => boolean(&value).map(|v| c.widget_system = v).is_some(),
+        "widget_media" => boolean(&value).map(|v| c.widget_media = v).is_some(),
+        k if k.starts_with("widget_pos_") => {
+            let name = k.trim_start_matches("widget_pos_").to_string();
+            c.widget_pos.retain(|(n, _)| *n != name);
+            if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+                true
+            } else {
+                let parts: Vec<Option<i32>> = value.split(',').map(|p| p.trim().parse().ok()).collect();
+                match parts.as_slice() {
+                    [Some(x), Some(y)] => {
+                        c.widget_pos.push((name, (*x, *y)));
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        }
+        "weather_city" => {
+            c.weather_city = value.clone();
+            true
+        }
+        "weather_units" => match value.to_ascii_lowercase().as_str() {
+            "c" | "celsius" => {
+                c.weather_fahrenheit = false;
+                true
+            }
+            "f" | "fahrenheit" => {
+                c.weather_fahrenheit = true;
+                true
+            }
+            _ => false,
+        },
+        "dock_media" => boolean(&value).map(|v| c.dock_media = v).is_some(),
+        "previews" => boolean(&value).map(|v| c.previews = v).is_some(),
+        "status_pill" => boolean(&value).map(|v| c.status_pill = v).is_some(),
+        "start_menu_on_launch" => boolean(&value).map(|v| c.start_menu_on_launch = v).is_some(),
+        "pinned" => {
+            c.pinned = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+            true
+        }
+        "start_at_login" => boolean(&value).map(|v| c.start_at_login = v).is_some(),
+        "fast_startup" => boolean(&value).map(|v| c.fast_startup = v).is_some(),
+        "search_url" => {
+            let ok = value.starts_with("http") && value.contains("{q}");
+            if ok {
+                c.search_url = value.clone();
+            }
+            ok
+        }
+        "hotkey_search" | "hotkey_arrange" | "hotkey_taskbar" => {
+            let off = value.is_empty() || value.eq_ignore_ascii_case("none");
+            let hk = if off { None } else { parse_hotkey(&value) };
+            if off || hk.is_some() {
+                match key {
+                    "hotkey_search" => c.hotkey_search = hk,
+                    "hotkey_arrange" => c.hotkey_arrange = hk,
+                    _ => c.hotkey_taskbar = hk,
+                }
+                true
+            } else {
+                false
+            }
+        }
+        _ => return None,
+    };
+    Some(ok)
+}
+
+impl Config {
+    /// Settings the dock draws from (besides `pinned`, which it compares
+    /// with its own items).
+    pub fn same_dock(&self, o: &Config) -> bool {
+        self.dungaw == o.dungaw
+            && self.pane == o.pane
+            && self.dock_size == o.dock_size
+            && self.dock_autohide == o.dock_autohide
+            && self.dock_media == o.dock_media
+            && self.status_pill == o.status_pill
+    }
+
+    pub fn same_widgets(&self, o: &Config) -> bool {
+        self.widgets == o.widgets
+            && self.widget_clock == o.widget_clock
+            && self.widget_weather == o.widget_weather
+            && self.widget_system == o.widget_system
+            && self.widget_media == o.widget_media
+            && self.widget_pos == o.widget_pos
+            && self.weather_city == o.weather_city
+            && self.weather_fahrenheit == o.weather_fahrenheit
+    }
+
+    /// Settings `apply_settings` acts on: shortcuts, sign-in, the taskbar.
+    pub fn same_system(&self, o: &Config) -> bool {
+        self.takeover == o.takeover
+            && self.windows_key_glint == o.windows_key_glint
+            && self.dock_size == o.dock_size
+            && self.start_at_login == o.start_at_login
+            && self.fast_startup == o.fast_startup
+            && self.hotkey_search == o.hotkey_search
+            && self.hotkey_arrange == o.hotkey_arrange
+            && self.hotkey_taskbar == o.hotkey_taskbar
+            && self.dungaw.is_some() == o.dungaw.is_some()
+            && self.pane.is_some() == o.pane.is_some()
+            && self.problems == o.problems
+    }
 }
 
 fn parse_defaults() -> Config {
@@ -339,6 +394,7 @@ fn parse_defaults() -> Config {
         dock_autohide: true,
         dock_media: true,
         previews: true,
+        status_pill: true,
         start_menu_on_launch: true,
         minimize_on_start: true,
         close_widget_apps: true,
@@ -493,8 +549,22 @@ mod tests {
         assert_eq!(c.hotkey_search.as_ref().unwrap().vk, 0x20);
         assert!(c.takeover);
         assert_eq!(c.dock_size_name(), "medium");
-        assert!(c.dock_autohide && c.dock_media);
+        assert!(c.dock_autohide && c.dock_media && c.status_pill);
         assert_eq!(c.pinned, vec!["dungaw", "pane"]);
+    }
+
+    #[test]
+    fn set_matches_parse() {
+        // A quiet save applies one line to the cached settings; it must
+        // land where a full re-read would.
+        let base = parse(DEFAULT_FILE);
+        for (k, v) in [("pinned", "pane | dungaw"), ("dock_size", "large"), ("widget_pos_clock", "10, 20"), ("status_pill", "false")] {
+            let mut quiet = base.clone();
+            assert_eq!(set(&mut quiet, k, v), Some(true));
+            let full = parse(&format!("{DEFAULT_FILE}\n{k} = {v}\n"));
+            assert_eq!(quiet, full, "{k}");
+        }
+        assert_eq!(set(&mut base.clone(), "nonsense", "1"), None);
     }
 
     #[test]

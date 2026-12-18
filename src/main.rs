@@ -568,18 +568,32 @@ fn resume_hotkeys() {
 }
 
 fn reload_settings(announce: bool) {
+    let t0 = Instant::now();
     let c = config::load();
     CONFIG_STAMP.with(|s| s.set(config_stamp()));
-    CONFIG.with(|cell| *cell.borrow_mut() = Some(c.clone()));
-    search::set_config(c.clone());
-    widgets::set_config(&c);
-    dock::set_config(c);
-    apply_settings(false);
+    apply_config(c);
+    util::log(&format!("settings reloaded in {} ms", t0.elapsed().as_millis()));
     if announce {
         notify("Glint", "Settings reloaded.", false);
     }
 }
 
+/// Makes `new` the settings, redoing only the parts that changed.
+fn apply_config(new: Config) {
+    let old = CONFIG.with(|cell| cell.borrow_mut().replace(new.clone()));
+    search::set_config(new.clone());
+    let changed = |same: fn(&Config, &Config) -> bool| old.as_ref().is_none_or(|o| !same(o, &new));
+    if changed(Config::same_widgets) {
+        widgets::set_config(&new);
+    }
+    let system = changed(Config::same_system);
+    // The dock compares `pinned` with what it shows and skips the rebuild
+    // when they already match (a drag it has drawn already).
+    dock::set_config(new);
+    if system {
+        apply_settings(false);
+    }
+}
 /// Glint's dock in place of Windows' taskbar and desktop icons, or back.
 fn set_takeover(on: bool) {
     let mut saved = SAVED_WORK_AREA.with(|s| s.get());
@@ -869,10 +883,22 @@ fn tray_menu(hwnd: HWND) {
 }
 
 /// Changes one `key = value` line in the settings file, keeping the rest,
-/// and applies it.
-fn save_setting(key: &str, value: &str) {
+/// and applies just that change: no re-read of the file, no rebuild of the
+/// parts it doesn't touch. (Edits made by hand still get a full reload.)
+pub(crate) fn save_setting(key: &str, value: &str) {
+    let t0 = Instant::now();
     write_setting(key, value);
-    reload_settings(false);
+    let mut c = cfg();
+    let key = key.to_ascii_lowercase();
+    match config::set(&mut c, &key, value) {
+        Some(true) => {
+            // The watcher would see the new file time: it's ours.
+            CONFIG_STAMP.with(|s| s.set(config_stamp()));
+            apply_config(c);
+        }
+        _ => reload_settings(false),
+    }
+    util::log(&format!("saved {key} in {} ms", t0.elapsed().as_millis()));
 }
 
 pub(crate) fn write_setting(key: &str, value: &str) {
