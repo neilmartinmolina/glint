@@ -20,7 +20,7 @@ Only one Glint runs at a time, and the newest wins. Updating keeps the version b
 fallback: if a new version crashes while starting (or twice in ten minutes), Glint goes back to it
 until a newer one arrives or you choose Try again in Settings › About.
 
-## What it does (v0.5.9)
+## What it does (v0.5.10)
 
 - **The dock:** a centered bar at the bottom, Mac style:
   - **Windows logo:** Glint's start menu (the search box, opening upward). Right-click for
@@ -28,16 +28,20 @@ until a newer one arrives or you choose Try again in Settings › About.
   - **Apps:** pinned apps (Dungaw and Pane to start with) and every open app, with their icons.
     A dot means open, the amber bar means in front. Click to bring forward, click again to
     minimize, click with several windows to cycle. Middle-click opens a new one.
-    Right-click: Keep in dock / Remove from dock, Open new window, Close.
+    Right-click: Keep in dock / Remove from dock, Open new window, Close. An app asking for
+    attention gets an amber ring until you open it.
     **Drag** icons to rearrange; drag an open app among your kept apps to keep it; drag a kept app
     up off the dock to remove it.
   - **Now playing (right side):** cover, song and artist from any app that reports to Windows
     (Spotify, Dungaw, YouTube in any browser…), with previous / play-pause / next.
     Click the cover to bring the player forward.
-  - **^ (far right):** a popup with Wi-Fi, sound and battery tiles on top and other apps' tray
-    icons below (click and right-click work as on the taskbar). Each tile opens Glint's own panel
-    right above the dock: nearby Wi-Fi networks to join or disconnect, a volume slider with mute
-    and the output device, battery details. Scroll on ^ to change the volume.
+  - **^:** a popup with other apps' tray icons (click and right-click work as on the taskbar).
+  - **Wi-Fi, sound and battery (next to ^):** live icons in their own pill. Click for **quick
+    settings**, modelled on Windows 11's: Wi-Fi and Bluetooth on and off (`>` for the network
+    list or Bluetooth devices), airplane mode, energy saver, accessibility (Magnifier, Narrator,
+    colour filters, sticky keys) and live captions; brightness and volume sliders; battery and a
+    Windows Settings gear at the bottom. Scroll on the pill to change the volume. Turn the pill off
+    in Settings › Dock to have them inside ^ as tiles instead.
   - **Clock:** opens a calendar with the time (scroll or use the arrows to change month; click the
     month to jump back to today).
   - **Gets out of the way:** maximized windows stop just above the dock; it slides down out of

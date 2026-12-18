@@ -32,9 +32,9 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
-    "Updates download by themselves now. When one is ready, Glint asks: restart now, or install it the next time Glint starts.",
-    "Task Manager now lists Glint under Apps, with its name and icon. Ending it there quits Glint cleanly.",
-    "Only one Glint runs at a time, the newest wins, and a crashing new version falls back to the one before.",
+    "Wi-Fi, sound and battery have their own spot next to ^. Click it for quick settings: Wi-Fi, Bluetooth, airplane mode, brightness, volume and more.",
+    "Rearranging dock icons is instant: the new order shows the moment you let go.",
+    "New icons throughout (Phosphor), and Glint does next to nothing while nothing changes.",
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));

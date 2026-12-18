@@ -1093,6 +1093,7 @@ fn click(spot: Spot) {
             };
             crate::search::hide();
             tray::hide_popup();
+            hide_label();
             if flyouts::is_quick_page() {
                 flyouts::hide();
             } else {
@@ -1457,6 +1458,11 @@ fn app_label(app_id: &str) -> String {
 }
 
 fn show_label(spot: Spot) {
+    // Quick settings is up over the pill: the label would cover its footer.
+    if spot == Spot::Status && pill_open() {
+        hide_label();
+        return;
+    }
     let Some((text, cx, top)) = with(|d| {
         let g = geometry(d);
         let r = match spot {

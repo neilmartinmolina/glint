@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.10
+
+- Wi-Fi, sound and battery move out of the ^ popup into their own pill between ^ and the clock
+  (Settings › Dock, on by default; off puts them back in ^). Click it for quick settings, modelled
+  on Windows 11's: Wi-Fi and Bluetooth tiles (toggle on the left, `>` on the right for the network
+  list or Bluetooth settings), airplane mode (turns every radio off and remembers which were on),
+  energy saver, accessibility (Magnifier, Narrator, colour filters, sticky keys) and live
+  captions; a brightness slider (laptop screens through WMI, external monitors through DDC/CI;
+  hidden when neither works) and a volume slider with mute and the volume mixer; the battery and a
+  Windows Settings gear at the bottom. Esc, clicking outside or clicking the pill closes it.
+  Scrolling on the pill changes the volume.
+- Dragging dock icons to rearrange them is instant: the dock draws the new order on release, and
+  saving it no longer reloads every setting. Every change Glint makes itself (Settings toggles,
+  widget positions, pinned apps) now applies just that setting; edits by hand in `glint.ini`
+  still reload the file.
+- Icons switch to Phosphor (MIT), embedded in the exe as two small fonts (35 KB). Wi-Fi, volume
+  and battery levels and the start button are glyphs now too.
+- Glint does next to nothing while nothing changes: volume, output device, network and battery
+  arrive as Windows' change notices instead of a 2-second poll; full-screen apps are noticed by
+  watching only the app in front, on its own thread; the dock's window list follows window events
+  (a 30-second check stays as a safety net) and caches each window's app ID; widgets repaint
+  only what changed (the clock once a minute, stats every 2.5 s, media when the song changes) and
+  pause while a maximized or full-screen window covers the desktop; the ^ popup repaints on tray
+  changes instead of a timer; each paint shares one GDI+ surface. `glint.log` gets a memory and
+  CPU line each minute for the first ten minutes, then hourly.
+- An app flashing its window for attention gets an amber ring in the dock until you open it.
+- A full-screen window that's minimized, hidden or on another desktop no longer keeps the dock
+  away.
+
 ## 0.5.9
 
 - Updates download by themselves: when the morning or evening check finds a new version, Glint

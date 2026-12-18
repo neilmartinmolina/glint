@@ -376,6 +376,20 @@ pub fn is_fullscreen(hwnd: HWND) -> bool {
         if class == "Progman" || class == "WorkerW" {
             return false;
         }
+        // Hidden, minimized or cloaked (another desktop): not in the way.
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            4,
+        );
+        if cloaked != 0 {
+            return false;
+        }
         let mut r = RECT::default();
         if GetWindowRect(hwnd, &mut r).is_err() {
             return false;
