@@ -24,6 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, Config};
+use crate::glyphs;
 use crate::search::{Act, ACCENT, BG, DIM, LINE, ROW_SEL, TEXT};
 use crate::util;
 
@@ -39,6 +40,35 @@ const WHATS_NEW: &[&str] = &[
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
+/// The settings card behind each section's rows, its edge and a row under
+/// the pointer.
+const CARD: COLORREF = COLORREF(31 | (30 << 8) | (34 << 16));
+const CARD_EDGE: COLORREF = COLORREF(43 | (41 << 8) | (46 << 16));
+const CARD_HOT: COLORREF = COLORREF(37 | (36 << 8) | (40 << 16));
+const HOT: COLORREF = COLORREF(56 | (52 << 8) | (46 << 16));
+
+/// The sidebar's width at 100%.
+const SIDEBAR_W: f32 = 236.0;
+/// The fixed header (section title and subtitle) above the scrolling rows.
+const HEADER_H: f32 = 112.0;
+/// A toggle's slide, in milliseconds.
+const TOGGLE_MS: f32 = 140.0;
+const TIMER_ANIM: usize = 1;
+
+/// Each section's icon and one line on what's in it.
+const SECTION_INFO: &[(&str, &str)] = &[
+    (glyphs::GEAR_SIX, "How Glint starts and what it takes over"),
+    (glyphs::APP_WINDOW, "What the dock shows and how it behaves"),
+    (glyphs::PALETTE, "Size, spacing, motion and the clock"),
+    (glyphs::SQUARES_FOUR, "Clock, weather, system and media on the desktop"),
+    (glyphs::CLOUD_SUN, "Where the weather comes from and how it reads"),
+    (glyphs::LAYOUT, "Pane and Dungaw side by side"),
+    (glyphs::FOLDERS, "Where Glint finds Pane and Dungaw"),
+    (glyphs::MAGNIFYING_GLASS, "The start menu's search"),
+    (glyphs::KEYBOARD, "Keys that work anywhere"),
+    (glyphs::ARROWS_CLOCKWISE, "Keeping Glint up to date"),
+    (glyphs::INFO, "Glint, its files and its log"),
+];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -385,6 +415,23 @@ struct Fonts {
     head: HFONT,
     body: HFONT,
     small: HFONT,
+    /// Sidebar icons.
+    icon: HFONT,
+    /// The brand name at the top of the sidebar.
+    brand: HFONT,
+}
+
+impl Control {
+    /// Whether the row does something (a soft highlight on hover).
+    fn clone_is_interactive(&self) -> bool {
+        !matches!(self, Control::Info)
+    }
+}
+
+impl Fonts {
+    fn all(&self) -> [HFONT; 6] {
+        [self.title, self.head, self.body, self.small, self.icon, self.brand]
+    }
 }
 
 struct Panel {
@@ -403,6 +450,13 @@ struct Panel {
     editing: Option<(usize, HWND)>,
     edit_brush: HBRUSH,
     fonts: Option<(f32, Fonts)>,
+    /// How far the rows are scrolled (pixels), and where it's heading.
+    scroll: f32,
+    scroll_to: f32,
+    /// The row under the pointer (a soft highlight).
+    hover_row: Option<usize>,
+    /// A toggle sliding: its row and when it started.
+    toggle_anim: Option<(usize, std::time::Instant)>,
 }
 
 /// Posted by the text box: wparam 1 = save, 0 = cancel.
@@ -493,7 +547,12 @@ fn title(mode: Mode) -> &'static str {
 fn create(mode: Mode) -> Option<HWND> {
     unsafe {
         let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?.into();
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        // Settings can be resized (its rows scroll); the tour stays fixed.
+        let style = if mode == Mode::Settings {
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME
+        } else {
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+        };
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("GlintPanel"),
@@ -530,14 +589,22 @@ fn create(mode: Mode) -> Option<HWND> {
                 editing: None,
                 edit_brush: CreateSolidBrush(ROW_SEL),
                 fonts: None,
+                scroll: 0.0,
+                scroll_to: 0.0,
+                hover_row: None,
+                toggle_anim: None,
             })
         });
         // Size the client area for this screen's scale, centered.
         let dpi = GetDpiForWindow(hwnd);
         let s = dpi as f32 / 96.0;
-        let mut r = RECT { left: 0, top: 0, right: (820.0 * s) as i32, bottom: (560.0 * s) as i32 };
-        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
+        let (cw, ch): (f32, f32) = if mode == Mode::Settings { (960.0, 660.0) } else { (820.0, 560.0) };
         let m = crate::layout::primary_monitor_rect();
+        // Never bigger than the screen leaves room for.
+        let cw = cw.min((m.right - m.left) as f32 / s - 80.0);
+        let ch = ch.min((m.bottom - m.top) as f32 / s - 140.0);
+        let mut r = RECT { left: 0, top: 0, right: (cw * s) as i32, bottom: (ch * s) as i32 };
+        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let _ = SetWindowPos(hwnd, None, m.left + (m.right - m.left - w) / 2, m.top + (m.bottom - m.top - h) / 2, w, h, SWP_NOZORDER);
         Some(hwnd)
@@ -552,10 +619,13 @@ struct Layout {
     h: i32,
     content_left: i32,
     content_right: i32,
+    /// Where the first row starts (scrolled).
     rows_top: i32,
+    /// Where rows may show: below the fixed header.
+    view_top: i32,
 }
 
-const ROW_H: f32 = 64.0;
+const ROW_H: f32 = 68.0;
 
 fn layout(hwnd: HWND, mode: Mode) -> Layout {
     let mut rc = RECT::default();
@@ -564,14 +634,63 @@ fn layout(hwnd: HWND, mode: Mode) -> Layout {
     }
     let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
     let px = |v: f32| (v * scale).round() as i32;
-    let sidebar = if mode == Mode::Settings { px(190.0) } else { 0 };
+    let settings = mode == Mode::Settings;
+    let sidebar = if settings { px(SIDEBAR_W) } else { 0 };
+    // Read without borrowing mutably: layout is asked for from inside paint.
+    let scroll = PANEL.with(|p| p.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.scroll))).unwrap_or(0.0);
+    let scroll = if settings { scroll.round() as i32 } else { 0 };
+    // Wide windows: the rows stop growing past a comfortable width.
+    let content_left = sidebar + px(40.0);
+    let content_right = (rc.right - px(40.0)).min(content_left + px(820.0));
     Layout {
         scale,
         w: rc.right,
         h: rc.bottom,
-        content_left: sidebar + px(32.0),
-        content_right: rc.right - px(32.0),
-        rows_top: if mode == Mode::Settings { px(88.0) } else { px(196.0) },
+        content_left,
+        content_right,
+        rows_top: if settings { px(HEADER_H) - scroll } else { px(196.0) },
+        view_top: if settings { px(HEADER_H) - px(8.0) } else { 0 },
+    }
+}
+
+/// How far the rows can scroll (pixels).
+fn max_scroll(hwnd: HWND, rows: usize) -> f32 {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    let content = (HEADER_H + rows as f32 * ROW_H + 56.0) * scale;
+    (content - rc.bottom as f32).max(0.0)
+}
+
+/// Scrolls by `delta` pixels, smoothly.
+fn scroll_by(hwnd: HWND, delta: f32) {
+    let c = crate::cfg();
+    let n = with(|p| current_rows(p, &c).len()).unwrap_or(0);
+    let max = max_scroll(hwnd, n);
+    with(|p| p.scroll_to = (p.scroll_to + delta).clamp(0.0, max));
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_ANIM, 15, None);
+    }
+}
+
+/// One frame of scrolling and toggle sliding; stops the timer when done.
+fn anim_tick(hwnd: HWND) {
+    let busy = with(|p| {
+        let d = p.scroll_to - p.scroll;
+        p.scroll = if d.abs() < 0.6 { p.scroll_to } else { p.scroll + d * 0.28 };
+        if p.toggle_anim.is_some_and(|(_, t)| t.elapsed().as_secs_f32() * 1000.0 >= TOGGLE_MS) {
+            p.toggle_anim = None;
+        }
+        p.scroll != p.scroll_to || p.toggle_anim.is_some()
+    })
+    .unwrap_or(false);
+    unsafe {
+        if !busy {
+            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -586,8 +705,16 @@ fn current_rows(p: &Panel, c: &Config) -> Vec<Row> {
 
 fn row_rect(l: &Layout, i: usize) -> RECT {
     let px = |v: f32| (v * l.scale).round() as i32;
-    let top = l.rows_top + i as i32 * px(ROW_H + 6.0);
+    // Rows sit together in one card, Windows 11 style.
+    let top = l.rows_top + i as i32 * px(ROW_H);
     RECT { left: l.content_left, top, right: l.content_right, bottom: top + px(ROW_H) }
+}
+
+/// The sidebar's section items.
+fn section_rect(l: &Layout, i: usize) -> RECT {
+    let px = |v: f32| (v * l.scale).round() as i32;
+    let top = px(100.0) + i as i32 * px(40.0);
+    RECT { left: px(12.0), top, right: px(SIDEBAR_W - 12.0), bottom: top + px(36.0) }
 }
 
 /// The control's own rectangle(s) on the right of a row.
@@ -602,10 +729,12 @@ fn control_rects(l: &Layout, r: RECT, control: &Control, dc: Option<(HDC, HFONT)
             // Each option as wide as its text.
             let mut rects = Vec::new();
             let mut x = right;
+            // One segmented control: the options touch, inside a track.
+            x -= px(3.0);
             for (label, _) in options.iter().rev() {
-                let w = text_width(dc, label) + px(24.0);
-                rects.push(pill(w, px(30.0), x));
-                x -= w + px(4.0);
+                let w = text_width(dc, label) + px(26.0);
+                rects.push(pill(w, px(28.0), x));
+                x -= w;
             }
             rects.reverse();
             rects
@@ -654,9 +783,12 @@ fn hit_test(hwnd: HWND, x: i32, y: i32) -> Option<Hit> {
     let px = |v: f32| (v * l.scale).round() as i32;
     let pt = POINT { x, y };
     let inside = |r: &RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
-    if mode == Mode::Settings && x < px(190.0) {
-        let i = ((y - px(72.0)) / px(40.0)).max(-1);
-        return (i >= 0 && (i as usize) < SECTIONS.len()).then_some(Hit::Section(i as usize));
+    if mode == Mode::Settings && x < px(SIDEBAR_W) {
+        return (0..SECTIONS.len()).find(|&i| inside(&section_rect(&l, i))).map(Hit::Section);
+    }
+    // Rows scrolled up under the header can't be clicked.
+    if y < l.view_top {
+        return None;
     }
     if mode != Mode::Settings {
         let (back, next, skip) = nav_rects(&l);
@@ -783,6 +915,11 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             with(|p| {
                 p.section = i;
                 p.capture = None;
+                // Each section opens at its top.
+                p.scroll = 0.0;
+                p.scroll_to = 0.0;
+                p.hover_row = None;
+                p.toggle_anim = None;
             });
         }
         Hit::Next => {
@@ -834,7 +971,13 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
         Hit::Control(i) => {
             let Some(r) = rows.get(i) else { return };
             match &r.control {
-                Control::Toggle(v) => save(r.key, if *v { "false" } else { "true" }),
+                Control::Toggle(v) => {
+                    with(|p| p.toggle_anim = Some((i, std::time::Instant::now())));
+                    unsafe {
+                        SetTimer(Some(hwnd), TIMER_ANIM, 15, None);
+                    }
+                    save(r.key, if *v { "false" } else { "true" });
+                }
                 Control::Button(_) => {
                     if let Some(a) = r.action {
                         do_action(a);
@@ -1067,6 +1210,20 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 return LRESULT(0);
             }
             let hit = hit_test(hwnd, x, y);
+            // The row under the pointer, for its soft highlight.
+            let row = {
+                let mode = with(|p| p.mode).unwrap_or(Mode::Settings);
+                let l = layout(hwnd, mode);
+                let c = crate::cfg();
+                let n = with(|p| current_rows(p, &c).len()).unwrap_or(0);
+                (0..n).find(|&i| {
+                    let r = row_rect(&l, i);
+                    y >= l.view_top && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+                })
+            };
+            if with(|p| std::mem::replace(&mut p.hover_row, row) != row).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             let changed = with(|p| {
                 if !p.tracking {
                     let mut t = TRACKMOUSEEVENT {
@@ -1092,8 +1249,43 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             with(|p| {
                 p.tracking = false;
                 p.hover = None;
+                p.hover_row = None;
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if with(|p| p.mode) == Some(Mode::Settings) {
+                end_edit(hwnd, true);
+                let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+                scroll_by(hwnd, -notches * ROW_H * 1.5 * scale);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ANIM => {
+            anim_tick(hwnd);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            // A bigger window may need less scrolling.
+            let c = crate::cfg();
+            let n = with(|p| current_rows(p, &c).len()).unwrap_or(0);
+            let max = max_scroll(hwnd, n);
+            with(|p| {
+                p.scroll = p.scroll.min(max);
+                p.scroll_to = p.scroll_to.min(max);
+            });
+            end_edit(hwnd, true);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let mm = &mut *(lp.0 as *mut MINMAXINFO);
+            let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            // Tall enough for every section in the sidebar (plus the title bar).
+            let sidebar = 100.0 + SECTIONS.len() as f32 * 40.0 + 20.0 + 40.0;
+            mm.ptMinTrackSize = POINT { x: (780.0 * s) as i32, y: (sidebar * s) as i32 };
             LRESULT(0)
         }
         WM_EDIT_DONE => {
@@ -1180,7 +1372,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let _ = DeleteObject(b.into());
             }
             if let Some(Some((_, f))) = with(|p| p.fonts.take()) {
-                for h in [f.title, f.head, f.body, f.small] {
+                for h in f.all() {
                     let _ = DeleteObject(h.into());
                 }
             }
@@ -1212,7 +1404,14 @@ fn make_fonts(scale: f32) -> Fonts {
             0,
             crate::gfx::pick_face(w!("Segoe UI"), -((px * scale).round() as i32)))
     };
-    Fonts { title: font(24.0, 600), head: font(14.5, 600), body: font(13.5, 400), small: font(12.0, 400) }
+    Fonts {
+        title: font(26.0, 600),
+        head: font(14.0, 600),
+        body: font(13.5, 400),
+        small: font(12.0, 400),
+        icon: crate::gfx::icon_font(-((17.0 * scale).round() as i32), crate::gfx::Weight::Regular),
+        brand: font(17.0, 700),
+    }
 }
 
 unsafe fn fill(dc: HDC, r: RECT, color: COLORREF) {
@@ -1255,6 +1454,9 @@ unsafe fn pill_button(dc: HDC, r: RECT, label: &str, font: HFONT, primary: bool,
         (false, false) => ROW_SEL,
     };
     round_fill(dc, r, radius, bg);
+    if !primary {
+        crate::gfx::round_outline(dc, r, radius, CARD_EDGE, scale.max(1.0));
+    }
     text(dc, label, r, font, if primary { BG } else { TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
@@ -1278,13 +1480,13 @@ unsafe fn paint(hwnd: HWND) {
     if need {
         let f = make_fonts(l.scale);
         if let Some(Some((_, old))) = with(|p| p.fonts.replace((l.scale, f))) {
-            for h in [old.title, old.head, old.body, old.small] {
+            for h in old.all() {
                 let _ = DeleteObject(h.into());
             }
         }
     }
-    let Some(Some((title_f, head_f, body_f, small_f))) =
-        with(|p| p.fonts.as_ref().map(|(_, f)| (f.title, f.head, f.body, f.small)))
+    let Some(Some((title_f, head_f, body_f, small_f, icon_f, brand_f))) =
+        with(|p| p.fonts.as_ref().map(|(_, f)| (f.title, f.head, f.body, f.small, f.icon, f.brand)))
     else {
         let _ = EndPaint(hwnd, &ps);
         return;
@@ -1293,27 +1495,9 @@ unsafe fn paint(hwnd: HWND) {
     let (section, page, hover, slider, capture, hint) =
         with(|p| (p.section, p.page, p.hover, p.slider, p.capture, p.capture_hint)).unwrap_or((0, 0, None, None, None, None));
 
-    let content = RECT { left: l.content_left, top: px(28.0), right: l.content_right, bottom: l.h };
     match mode {
-        Mode::Settings => {
-            fill(mem, RECT { left: 0, top: 0, right: px(190.0), bottom: l.h }, SIDEBAR_BG);
-            fill(mem, RECT { left: px(190.0), top: 0, right: px(190.0) + 1, bottom: l.h }, LINE);
-            text(mem, "Glint", RECT { left: px(24.0), top: px(22.0), right: px(180.0), bottom: px(56.0) }, head_f, ACCENT, DT_SINGLELINE | DT_VCENTER);
-            for (i, name) in SECTIONS.iter().enumerate() {
-                let top = px(72.0) + i as i32 * px(40.0);
-                let r = RECT { left: px(12.0), top, right: px(178.0), bottom: top + px(34.0) };
-                let selected = i == section;
-                if selected || hover == Some(Hit::Section(i)) {
-                    round_fill(mem, r, px(16.0), ROW_SEL);
-                }
-                if selected {
-                    fill(mem, RECT { left: r.left, top: r.top + px(9.0), right: r.left + px(3.0), bottom: r.bottom - px(9.0) }, ACCENT);
-                }
-                let tr = RECT { left: r.left + px(16.0), ..r };
-                text(mem, name, tr, body_f, if selected { TEXT } else { DIM }, DT_SINGLELINE | DT_VCENTER);
-            }
-            text(mem, SECTIONS[section], RECT { bottom: content.top + px(40.0), ..content }, title_f, TEXT, DT_SINGLELINE | DT_VCENTER);
-        }
+        // Drawn after the rows (below), so rows scroll under the header.
+        Mode::Settings => {}
         Mode::Welcome => {
             let (title_s, paras, _) = welcome_page(page, &c);
             // A little glint, then the page.
@@ -1351,36 +1535,83 @@ unsafe fn paint(hwnd: HWND) {
         }
     }
 
-    // Rows (settings, or the tour's setup page).
+    // Rows (settings, or the tour's setup page): one card, rows divided by
+    // hairlines. Only the rows in view are drawn.
     let rows = with(|p| current_rows(p, &c)).unwrap_or_default();
+    let hover_row = with(|p| p.hover_row).flatten();
+    let toggle_anim = with(|p| p.toggle_anim).flatten();
     let l2 = Layout { ..l };
+    let shapes = crate::gfx::batch(mem);
+    if !rows.is_empty() {
+        let first = row_rect(&l2, 0);
+        let last = row_rect(&l2, rows.len() - 1);
+        let card = RECT { top: first.top, bottom: last.bottom, ..first };
+        round_fill(mem, card, px(16.0), CARD_EDGE);
+        let inner = RECT { left: card.left + 1, top: card.top + 1, right: card.right - 1, bottom: card.bottom - 1 };
+        round_fill(mem, inner, px(15.0), CARD);
+    }
     for (i, r) in rows.iter().enumerate() {
         let rr = row_rect(&l2, i);
-        round_fill(mem, rr, px(12.0), SIDEBAR_BG);
+        if rr.bottom < l2.view_top || rr.top > l.h {
+            continue;
+        }
+        if hover_row == Some(i) && r.control.clone_is_interactive() {
+            let inset = px(4.0);
+            round_fill(mem, RECT { left: rr.left + inset, top: rr.top + inset, right: rr.right - inset, bottom: rr.bottom - inset }, px(10.0), CARD_HOT);
+        }
+        if i > 0 {
+            fill(mem, RECT { left: rr.left + px(18.0), top: rr.top, right: rr.right - px(18.0), bottom: rr.top + 1 }, CARD_EDGE);
+        }
         let rects = control_rects(&l2, rr, &r.control, Some((mem, body_f)));
         let ctrl_left = rects.first().map(|r| r.left).unwrap_or(rr.right) - px(16.0);
-        let text_r = RECT { left: rr.left + px(18.0), top: rr.top, right: ctrl_left, bottom: rr.bottom };
+        let text_r = RECT { left: rr.left + px(20.0), top: rr.top, right: ctrl_left, bottom: rr.bottom };
         let mid = (rr.top + rr.bottom) / 2;
         if r.desc.is_empty() {
             text(mem, &r.label, text_r, head_f, TEXT, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         } else {
-            text(mem, &r.label, RECT { bottom: mid + px(1.0), top: mid - px(20.0), ..text_r }, head_f, TEXT, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            text(mem, &r.desc, RECT { top: mid + px(2.0), bottom: mid + px(20.0), ..text_r }, small_f, DIM, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            text(mem, &r.label, RECT { bottom: mid + px(1.0), top: mid - px(21.0), ..text_r }, head_f, TEXT, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            text(mem, &r.desc, RECT { top: mid + px(3.0), bottom: mid + px(22.0), ..text_r }, small_f, DIM, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
         let hot = |h: Hit| hover == Some(h);
         match &r.control {
             Control::Toggle(on) => {
                 let t = rects[0];
-                round_fill(mem, t, t.bottom - t.top, if *on { ACCENT } else { LINE });
-                let k = (t.bottom - t.top) - px(6.0);
-                let kx = if *on { t.right - px(3.0) - k } else { t.left + px(3.0) };
-                round_fill(mem, RECT { left: kx, top: t.top + px(3.0), right: kx + k, bottom: t.top + px(3.0) + k }, k, if *on { BG } else { TEXT });
+                // Slides over TOGGLE_MS after a click.
+                let mut pos = if *on { 1.0 } else { 0.0 };
+                if let Some((ai, started)) = toggle_anim {
+                    if ai == i {
+                        let k = (started.elapsed().as_secs_f32() * 1000.0 / TOGGLE_MS).min(1.0);
+                        let k = 1.0 - (1.0 - k).powi(3);
+                        pos = if *on { k } else { 1.0 - k };
+                    }
+                }
+                let h = t.bottom - t.top;
+                if pos > 0.5 {
+                    round_fill(mem, t, h, if hot(Hit::Control(i)) { COLORREF(255 | (190 << 8) | (90 << 16)) } else { ACCENT });
+                } else {
+                    round_fill(mem, t, h, if hot(Hit::Control(i)) { HOT } else { CARD });
+                    crate::gfx::round_outline(mem, t, h, DIM, (1.0 * l.scale).max(1.0));
+                }
+                let k = h - px(if pos > 0.5 { 8.0 } else { 10.0 });
+                let travel = (t.right - t.left) - h;
+                let cx = t.left + h / 2 + (travel as f32 * pos) as i32;
+                let cy = (t.top + t.bottom) / 2;
+                round_fill(mem, RECT { left: cx - k / 2, top: cy - k / 2, right: cx + k / 2, bottom: cy + k / 2 }, k, if pos > 0.5 { BG } else { DIM });
             }
             Control::Choice(options, current) => {
+                // A segmented control: a track, the chosen segment lit.
+                if let (Some(a), Some(z)) = (rects.first(), rects.last()) {
+                    let track = RECT { left: a.left - px(3.0), top: a.top - px(3.0), right: z.right + px(3.0), bottom: a.bottom + px(3.0) };
+                    round_fill(mem, track, track.bottom - track.top, SIDEBAR_BG);
+                    crate::gfx::round_outline(mem, track, track.bottom - track.top, CARD_EDGE, (1.0 * l.scale).max(1.0));
+                }
                 for (o, ((label, value), rect)) in options.iter().zip(&rects).enumerate() {
                     let selected = value == current;
-                    let bg = if selected { ACCENT } else if hot(Hit::Option(i, o)) { COLORREF(56 | (52 << 8) | (46 << 16)) } else { ROW_SEL };
-                    round_fill(mem, *rect, rect.bottom - rect.top, bg);
+                    if selected {
+                        round_fill(mem, *rect, rect.bottom - rect.top, ACCENT);
+                    } else if hot(Hit::Option(i, o)) {
+                        round_fill(mem, *rect, rect.bottom - rect.top, HOT);
+                    }
                     text(mem, label, *rect, body_f, if selected { BG } else { TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }
@@ -1389,15 +1620,17 @@ unsafe fn paint(hwnd: HWND) {
                 let v = slider.filter(|(si, _)| *si == i).map(|(_, v)| v).unwrap_or(*value);
                 let frac = (v - min) as f32 / (max - min).max(1) as f32;
                 let ty = (t.top + t.bottom) / 2;
-                round_fill(mem, RECT { left: t.left, top: ty - px(2.0), right: t.right, bottom: ty + px(2.0) }, px(4.0), LINE);
+                round_fill(mem, RECT { left: t.left, top: ty - px(2.0), right: t.right, bottom: ty + px(2.0) }, px(4.0), CARD_EDGE);
                 let kx = t.left + ((t.right - t.left) as f32 * frac) as i32;
                 round_fill(mem, RECT { left: t.left, top: ty - px(2.0), right: kx, bottom: ty + px(2.0) }, px(4.0), ACCENT);
-                let k = px(16.0);
+                let k = px(18.0);
                 round_fill(mem, RECT { left: kx - k / 2, top: ty - k / 2, right: kx + k / 2, bottom: ty + k / 2 }, k, TEXT);
+                let dot = px(8.0);
+                round_fill(mem, RECT { left: kx - dot / 2, top: ty - dot / 2, right: kx + dot / 2, bottom: ty + dot / 2 }, dot, ACCENT);
                 text(mem, &format!("{v}{unit}"), RECT { left: t.right + px(10.0), top: t.top, right: rr.right - px(12.0), bottom: t.bottom }, body_f, TEXT, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
             }
             Control::Path => {
-                pill_button(mem, rects[0], "Change…", body_f, false, hot(Hit::PathChange(i)), l.scale);
+                pill_button(mem, rects[0], "Change\u{2026}", body_f, false, hot(Hit::PathChange(i)), l.scale);
                 pill_button(mem, rects[1], "Auto", body_f, false, hot(Hit::PathAuto(i)), l.scale);
             }
             Control::Hotkey(current) => {
@@ -1405,14 +1638,12 @@ unsafe fn paint(hwnd: HWND) {
                 let recording = capture == Some(i);
                 let label = if recording {
                     let held = held_modifiers();
-                    if held.is_empty() { "Press keys…".to_string() } else { format!("{held}+…") }
+                    if held.is_empty() { "Press keys\u{2026}".to_string() } else { format!("{held}+\u{2026}") }
                 } else {
                     current.clone()
                 };
-                round_fill(mem, t, px(10.0), if recording || hot(Hit::Control(i)) { COLORREF(56 | (52 << 8) | (46 << 16)) } else { ROW_SEL });
-                if recording {
-                    round_outline(mem, t, px(10.0), ACCENT);
-                }
+                round_fill(mem, t, px(10.0), if recording || hot(Hit::Control(i)) { HOT } else { SIDEBAR_BG });
+                crate::gfx::round_outline(mem, t, px(10.0), if recording { ACCENT } else { CARD_EDGE }, (1.0 * l.scale).max(1.0));
                 text(mem, &label, t, body_f, if recording { ACCENT } else { TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             Control::Button(label) => pill_button(mem, rects[0], label, body_f, false, hot(Hit::Control(i)), l.scale),
@@ -1420,10 +1651,11 @@ unsafe fn paint(hwnd: HWND) {
             Control::Text(value, placeholder) => {
                 let t = rects[0];
                 let editing = with(|p| p.editing.map(|e| e.0)).flatten() == Some(i);
-                round_fill(mem, t, px(10.0), if hot(Hit::Control(i)) && !editing { COLORREF(56 | (52 << 8) | (46 << 16)) } else { ROW_SEL });
+                round_fill(mem, t, px(10.0), if hot(Hit::Control(i)) && !editing { HOT } else { ROW_SEL });
                 if editing {
                     round_outline(mem, t, px(10.0), ACCENT);
                 } else {
+                    crate::gfx::round_outline(mem, t, px(10.0), CARD_EDGE, (1.0 * l.scale).max(1.0));
                     let (shown, color) = if value.is_empty() { (*placeholder, DIM) } else { (value.as_str(), TEXT) };
                     let tr = RECT { left: t.left + px(12.0), right: t.right - px(12.0), ..t };
                     text(mem, shown, tr, body_f, color, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1431,9 +1663,58 @@ unsafe fn paint(hwnd: HWND) {
             }
         }
     }
+
+    if mode == Mode::Settings {
+        // The fixed header: rows scroll beneath it.
+        let sidebar_r = px(SIDEBAR_W);
+        fill(mem, RECT { left: sidebar_r, top: 0, right: l.w, bottom: l2.view_top }, BG);
+        let head = RECT { left: l.content_left, top: px(30.0), right: l.content_right, bottom: px(68.0) };
+        text(mem, SECTIONS[section], head, title_f, TEXT, DT_SINGLELINE | DT_VCENTER);
+        let sub = RECT { top: px(68.0), bottom: px(92.0), ..head };
+        text(mem, SECTION_INFO.get(section).map(|i| i.1).unwrap_or(""), sub, body_f, DIM, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        let scrolled = with(|p| p.scroll).unwrap_or(0.0) > 0.5;
+        if scrolled {
+            fill(mem, RECT { left: sidebar_r + 1, top: l2.view_top - 1, right: l.w, bottom: l2.view_top }, CARD_EDGE);
+        }
+        // An overlay scrollbar when the section is taller than the window.
+        let max = max_scroll(hwnd, rows.len());
+        if max > 0.0 {
+            let view_h = (l.h - l2.view_top) as f32;
+            let total = view_h + max;
+            let thumb_h = (view_h * view_h / total).max(px(32.0) as f32);
+            let pos = with(|p| p.scroll).unwrap_or(0.0) / max;
+            let y = l2.view_top as f32 + px(6.0) as f32 + (view_h - thumb_h - px(12.0) as f32) * pos;
+            let x = l.w - px(8.0);
+            round_fill(mem, RECT { left: x, top: y as i32, right: x + px(4.0), bottom: (y + thumb_h) as i32 }, px(4.0), CARD_EDGE);
+        }
+
+        // Sidebar: the brand, then each section with its icon.
+        fill(mem, RECT { left: 0, top: 0, right: sidebar_r, bottom: l.h }, SIDEBAR_BG);
+        fill(mem, RECT { left: sidebar_r, top: 0, right: sidebar_r + 1, bottom: l.h }, LINE);
+        draw_glint(mem, px(36.0), px(46.0), l.scale * 0.8);
+        text(mem, "Glint", RECT { left: px(60.0), top: px(28.0), right: sidebar_r - px(12.0), bottom: px(50.0) }, brand_f, TEXT, DT_SINGLELINE | DT_VCENTER);
+        text(mem, &format!("Version {}", util::version()), RECT { left: px(60.0), top: px(48.0), right: sidebar_r - px(12.0), bottom: px(66.0) }, small_f, DIM, DT_SINGLELINE | DT_VCENTER);
+        for (i, name) in SECTIONS.iter().enumerate() {
+            let r = section_rect(&l, i);
+            let selected = i == section;
+            if selected {
+                round_fill(mem, r, px(16.0), ROW_SEL);
+                round_fill(mem, RECT { left: r.left, top: r.top + px(10.0), right: r.left + px(3.0), bottom: r.bottom - px(10.0) }, px(3.0), ACCENT);
+            } else if hover == Some(Hit::Section(i)) {
+                round_fill(mem, r, px(16.0), CARD);
+            }
+            let icon = SECTION_INFO.get(i).map(|x| x.0).unwrap_or("");
+            let ir = RECT { left: r.left + px(14.0), right: r.left + px(40.0), ..r };
+            text(mem, icon, ir, icon_f, if selected { ACCENT } else { DIM }, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            let tr = RECT { left: r.left + px(48.0), ..r };
+            text(mem, name, tr, if selected { head_f } else { body_f }, if selected { TEXT } else { DIM }, DT_SINGLELINE | DT_VCENTER);
+        }
+    }
+    drop(shapes);
+
     // Shortcut recording help under the rows.
     if capture.is_some() {
-        let y = l2.rows_top + rows.len() as i32 * px(ROW_H + 6.0) + px(6.0);
+        let y = l2.rows_top + rows.len() as i32 * px(ROW_H) + px(10.0);
         let msg = hint.unwrap_or("Press the new shortcut. Esc cancels, Backspace turns it off.");
         text(mem, msg, RECT { left: l.content_left + px(4.0), top: y, right: l.content_right, bottom: y + px(24.0) }, small_f, if hint.is_some() { ACCENT } else { DIM }, DT_SINGLELINE | DT_VCENTER);
     }

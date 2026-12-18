@@ -19,6 +19,11 @@
 - The brightness slider sets the brightness (WMI wanted its timeout as a signed number; DDC/CI is
   tried too when WMI refuses).
 - The clock is easier to read: a bigger, bolder time and a brighter date.
+- A new look for Glint's settings: a bigger window you can resize, a sidebar with Glint's star,
+  its version and an icon for each section, a subtitle under each section's title, and each
+  section's rows together in one rounded card with hover highlights. Toggles slide, choices are
+  segmented controls, and long sections scroll smoothly under a fixed header with an overlay
+  scrollbar. Only the rows in view are drawn, and timers run only while something moves.
 - Magnify on hover: icons grow as the pointer passes over them, Mac style.
 - Smooth resizing: the dock animates its width as apps open and close, new icons grow in, and a
   dropped icon glides into its slot.

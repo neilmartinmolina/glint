@@ -20,6 +20,7 @@ bluetooth bluetooth-slash airplane person-arms-spread leaf subtitles sun
 sliders-horizontal windows-logo calendar-blank push-pin app-window desktop
 bell bell-slash clipboard timer cpu memory hard-drives sun-dim moon cloud
 cloud-sun cloud-rain cloud-snow cloud-lightning cloud-fog
+keyboard info arrows-clockwise palette layout folders plug
 """.split()
 
 pkg = sys.argv[1] if len(sys.argv) > 1 else "package"
