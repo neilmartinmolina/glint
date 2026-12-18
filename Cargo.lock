@@ -50,6 +50,7 @@ version = "0.5.9"
 dependencies = [
  "embed-resource",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

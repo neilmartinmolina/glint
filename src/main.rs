@@ -81,6 +81,8 @@ const TIMER_CONFIG: usize = 12;
 const TIMER_UPDATE: usize = 13;
 const TIMER_GREET: usize = 14;
 const TIMER_PROMPT: usize = 15;
+/// Logs Glint's memory and CPU: each minute for the first 10, then hourly.
+const TIMER_PERF: usize = 16;
 
 pub(crate) const MAIN_CLASS: PCWSTR = w!("GlintMain");
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -460,6 +462,7 @@ fn main() {
         guard::spawn();
         guard::watch_ui();
         util::trim_memory();
+        SetTimer(Some(hwnd), TIMER_PERF, 60_000, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1050,6 +1053,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER => {
             match wp.0 {
                 TIMER_WAIT => wait_tick(),
+                TIMER_PERF => {
+                    static ROUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let n = ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    util::log(&util::perf_line());
+                    if n == 10 {
+                        SetTimer(Some(hwnd), TIMER_PERF, 60 * 60_000, None);
+                    }
+                }
                 TIMER_PROMPT => {
                     let _ = KillTimer(Some(hwnd), TIMER_PROMPT);
                     if let updater::State::Ready(v) = updater::state() {

@@ -745,7 +745,7 @@ unsafe fn paint(hwnd: HWND) {
         icon_button(g.refresh, "\u{E72C}", Hit::Refresh);
         match f.kind {
             Kind::Sound => {
-                let st = status::read(false, Net::Offline);
+                let st = status::read(false, None);
                 text_at(mem, "Sound", title_r, fonts.title, TEXT, DT_LEFT);
                 text_at(mem, f.device.as_deref().unwrap_or("No sound output"), sub_r, fonts.small, DIM, DT_LEFT);
                 let muted = st.muted || st.volume == Some(0.0);
@@ -802,7 +802,7 @@ unsafe fn paint(hwnd: HWND) {
                 button(g.footer, "Power & battery settings", Hit::Footer);
             }
             Kind::Network => {
-                let wired = status::read(true, Net::Offline).net == Net::Wired;
+                let wired = status::read(true, None).net == Net::Wired;
                 text_at(mem, if f.has_wifi { "Wi-Fi" } else { "Network" }, title_r, fonts.title, TEXT, DT_LEFT);
                 let status_line = match (&f.message, &f.current) {
                     (Some(m), _) => m.clone(),

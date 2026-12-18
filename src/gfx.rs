@@ -8,6 +8,7 @@
 //! the same device context; text stays with GDI (ClearType). Fonts pick
 //! Windows 11's own UI faces when the PC has them.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
@@ -29,21 +30,63 @@ fn argb(c: COLORREF) -> u32 {
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
+thread_local! {
+    /// The GDI+ surface of the paint in progress (see `Batch`): its DC and
+    /// graphics.
+    static BATCH: Cell<(isize, *mut GpGraphics)> = const { Cell::new((0, std::ptr::null_mut())) };
+}
+
+unsafe fn new_graphics(dc: HDC) -> Option<*mut GpGraphics> {
+    let mut g: *mut GpGraphics = std::ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut g).0 != 0 || g.is_null() {
+        return None;
+    }
+    let _ = GdipSetSmoothingMode(g, SmoothingModeAntiAlias8x8);
+    let _ = GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    Some(g)
+}
+
+/// One GDI+ surface shared by every shape drawn on `dc` until it's
+/// dropped, instead of one per shape. Make one per paint, on the memory
+/// DC, after selecting its bitmap and before drawing.
+pub struct Batch {
+    prev: (isize, *mut GpGraphics),
+}
+
+pub unsafe fn batch(dc: HDC) -> Batch {
+    let prev = BATCH.with(|b| b.get());
+    if let Some(g) = new_graphics(dc) {
+        BATCH.with(|b| b.set((dc.0 as isize, g)));
+    }
+    Batch { prev }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let (_, g) = BATCH.with(|b| b.replace(self.prev));
+        if !g.is_null() && g != self.prev.1 {
+            unsafe {
+                let _ = GdipDeleteGraphics(g);
+            }
+        }
+    }
+}
+
 /// An anti-aliased GDI+ surface on `dc`, flushed when dropped (so GDI text
-/// drawn afterwards lands on top).
+/// drawn afterwards lands on top). Borrows the paint's `Batch` surface when
+/// there is one for this DC.
 struct Surface {
     g: *mut GpGraphics,
+    owned: bool,
 }
 
 impl Surface {
     unsafe fn new(dc: HDC) -> Option<Surface> {
-        let mut g: *mut GpGraphics = std::ptr::null_mut();
-        if GdipCreateFromHDC(dc, &mut g).0 != 0 || g.is_null() {
-            return None;
+        let (bdc, bg) = BATCH.with(|b| b.get());
+        if bdc == dc.0 as isize && !bg.is_null() {
+            return Some(Surface { g: bg, owned: false });
         }
-        let _ = GdipSetSmoothingMode(g, SmoothingModeAntiAlias8x8);
-        let _ = GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-        Some(Surface { g })
+        new_graphics(dc).map(|g| Surface { g, owned: true })
     }
 
     unsafe fn fill_path(&self, path: *mut GpPath, color: COLORREF) {
@@ -67,7 +110,12 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
-            let _ = GdipDeleteGraphics(self.g);
+            if self.owned {
+                let _ = GdipDeleteGraphics(self.g);
+            } else {
+                // Finish this shape before any GDI text goes on top.
+                let _ = GdipFlush(self.g, FlushIntentionSync);
+            }
         }
     }
 }

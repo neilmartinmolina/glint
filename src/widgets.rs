@@ -86,6 +86,10 @@ struct Widgets {
     cover_bytes: Option<Vec<u8>>,
     fonts: Option<(f32, Fonts)>,
     config: Option<Config>,
+    /// The minute the clock widget last showed.
+    minute: u16,
+    /// A maximized or full-screen window hides the desktop: no work.
+    covered: bool,
 }
 
 thread_local! {
@@ -134,9 +138,6 @@ pub fn create(hinst: HINSTANCE) {
             let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, (&border as *const COLORREF).cast(), 4);
             windows.push((*kind, h));
         }
-        if let Some((_, first)) = windows.first() {
-            SetTimer(Some(*first), TIMER_TICK, 1000, None);
-        }
         W.with(|c| {
             *c.borrow_mut() = Some(Widgets {
                 windows,
@@ -147,6 +148,8 @@ pub fn create(hinst: HINSTANCE) {
                 cover_bytes: None,
                 fonts: None,
                 config: None,
+                minute: u16::MAX,
+                covered: false,
             })
         });
     }
@@ -189,6 +192,76 @@ pub fn set_config(c: &Config) {
             let _ = InvalidateRect(Some(h), None, false);
         }
     }
+    media_changed();
+    schedule();
+}
+
+/// Sets the next tick: every 2.5 s while the stats widget is up (its
+/// readings move), otherwise just when the clock's minute turns. No timer
+/// at all with every widget off.
+fn schedule() {
+    let Some((first, cfg)) = with(|w| (w.windows.first().map(|(_, h)| *h), w.config.clone())) else { return };
+    let (Some(first), Some(c)) = (first, cfg) else { return };
+    let any = KINDS.iter().any(|k| k.enabled(&c));
+    unsafe {
+        if !any {
+            let _ = KillTimer(Some(first), TIMER_TICK);
+            return;
+        }
+        let ms = if Kind::System.enabled(&c) {
+            2500
+        } else {
+            let t = windows::Win32::System::SystemInformation::GetLocalTime();
+            (60 - t.wSecond as u32) * 1000 - (t.wMilliseconds as u32).min(999) + 20
+        };
+        SetTimer(Some(first), TIMER_TICK, ms, None);
+    }
+}
+
+fn hwnd_of(kind: Kind) -> Option<HWND> {
+    with(|w| w.windows.iter().find(|(k, _)| *k == kind).map(|(_, h)| *h)).flatten()
+}
+
+fn repaint(kind: Kind) {
+    if let Some(h) = hwnd_of(kind) {
+        unsafe {
+            if IsWindowVisible(h).as_bool() {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+    }
+}
+
+/// Whether a maximized or full-screen window on the main screen hides the
+/// desktop (and so the widgets).
+fn desktop_covered() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == primary
+            && (IsZoomed(fg).as_bool() || crate::layout::is_fullscreen(fg))
+    }
+}
+
+/// What's playing changed (the dock passes the media thread's notice on).
+pub fn media_changed() {
+    let now = media::now();
+    let scale = crate::layout::primary_scale();
+    let on = with(|w| {
+        let bytes = now.as_ref().and_then(|n| n.art.clone());
+        if bytes != w.cover_bytes {
+            w.cover = bytes.as_ref().and_then(|b| media::decode_cover(b, (80.0 * scale) as i32));
+            w.cover_bytes = bytes;
+        }
+        w.now = now;
+        w.config.as_ref().is_some_and(|c| Kind::Media.enabled(c))
+    });
+    if on == Some(true) {
+        repaint(Kind::Media);
+    }
 }
 
 fn kind_of(hwnd: HWND) -> Kind {
@@ -206,23 +279,31 @@ fn repaint_all() {
     }
 }
 
-/// Once a second: stats, what's playing, the clock.
+/// The stats widget's pace, or the clock's minute. Nothing while covered.
 fn tick() {
-    let stats = with(|w| w.sampler.sample());
-    let now = media::now();
-    let scale = crate::layout::primary_scale();
-    with(|w| {
-        if let Some(s) = stats {
-            w.stats = s;
-        }
-        let bytes = now.as_ref().and_then(|n| n.art.clone());
-        if bytes != w.cover_bytes {
-            w.cover = bytes.as_ref().and_then(|b| media::decode_cover(b, (80.0 * scale) as i32));
-            w.cover_bytes = bytes;
-        }
-        w.now = now;
-    });
-    repaint_all();
+    schedule();
+    let covered = desktop_covered();
+    let Some((was_covered, cfg)) = with(|w| (std::mem::replace(&mut w.covered, covered), w.config.clone())) else { return };
+    let Some(c) = cfg else { return };
+    if covered {
+        return;
+    }
+    if Kind::System.enabled(&c) {
+        let stats = with(|w| w.sampler.sample());
+        with(|w| {
+            if let Some(s) = stats {
+                w.stats = s;
+            }
+        });
+        repaint(Kind::System);
+    }
+    let minute = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wMinute;
+    if with(|w| std::mem::replace(&mut w.minute, minute)) != Some(minute) {
+        repaint(Kind::Clock);
+    }
+    if was_covered {
+        repaint_all();
+    }
 }
 
 /// The media widget's control buttons (prev, play, next), in client pixels.
@@ -458,6 +539,7 @@ unsafe fn paint(hwnd: HWND) {
         let old = SelectObject(mem, bmp.into());
         SetBkMode(mem, TRANSPARENT);
         fill(mem, rc, BG);
+        let shapes = crate::gfx::batch(mem);
         let pad = px(16.0);
         let inner = RECT { left: pad, top: pad, right: rc.right - pad, bottom: rc.bottom - pad };
 
@@ -584,6 +666,7 @@ unsafe fn paint(hwnd: HWND) {
             }
         }
 
+        drop(shapes);
         let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old);
         let _ = DeleteObject(bmp.into());

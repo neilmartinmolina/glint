@@ -138,6 +138,31 @@ pub fn run(exe: &Path, args: Option<&str>) -> bool {
 
 /// Gives back memory pages Glint isn't using right now. Windows pages them
 /// back in on demand, so this only makes the resting footprint honest.
+/// One line on Glint's footprint for the log: memory in use, CPU time so
+/// far, and GDI/USER objects (to spot leaks over hours).
+pub fn perf_line() -> String {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetProcessTimes;
+    use windows::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS};
+    unsafe {
+        let p = GetCurrentProcess();
+        let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        let _ = GetProcessMemoryInfo(p, &mut m, m.cb);
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let _ = GetProcessTimes(p, &mut c, &mut e, &mut k, &mut u);
+        let ticks = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000;
+        format!(
+            "perf: {:.1} MB in use (peak {:.1}), CPU {} ms, GDI {}, USER {}",
+            m.WorkingSetSize as f64 / 1048576.0,
+            m.PeakWorkingSetSize as f64 / 1048576.0,
+            ticks(k) + ticks(u),
+            GetGuiResources(p, GR_GDIOBJECTS),
+            GetGuiResources(p, GR_USEROBJECTS),
+        )
+    }
+}
+
 pub fn trim_memory() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);

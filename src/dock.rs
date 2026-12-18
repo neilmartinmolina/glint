@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
@@ -16,7 +17,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -25,11 +26,15 @@ use crate::config::Config;
 use crate::icons::{self, Icon};
 use crate::media::{self, Command, Now};
 use crate::search::{Act, ACCENT, BG, DIM, LINE, ROW_SEL, TEXT};
-use crate::status::{self, Net, Status};
+use crate::status::{self, Status};
 use crate::flyouts::{self, Kind};
 use crate::{layout, tray, util};
 
 pub const WM_DOCK_MEDIA: u32 = WM_APP + 10;
+/// Volume, network or power changed (from `status::watch`).
+const WM_DOCK_STATUS: u32 = WM_APP + 11;
+/// The app in front went full screen or back (from the zoom watcher).
+const WM_DOCK_ZOOM: u32 = WM_APP + 12;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_SLOW: usize = 2;
@@ -37,6 +42,16 @@ const TIMER_ANIM: usize = 3;
 const TIMER_PEEK: usize = 4;
 const TIMER_ZOOM: usize = 5;
 const TIMER_CHEVRON: usize = 6;
+// Shell hook codes (WPARAM of the SHELLHOOK message).
+const SH_DESTROYED: u32 = 2;
+const SH_ACTIVATED: u32 = 4;
+const SH_RUDE_ACTIVATED: u32 = 0x8004;
+const SH_FLASH: u32 = 0x8006;
+const TIMER_CLOCK: usize = 7;
+const TIMER_STATUS: usize = 8;
+/// A safety net: windows are tracked through events, but re-read them now
+/// and then in case one was missed.
+const SAFETY_REFRESH_MS: u32 = 30_000;
 /// How long the ^ takes to turn over.
 const CHEVRON_MS: f32 = 180.0;
 
@@ -136,12 +151,15 @@ struct Dock {
     peek: bool,
     anim: Option<Anim>,
     status: Status,
-    status_ticks: u32,
     drag: Option<Drag>,
     config: Option<Config>,
     /// The ^: 0 points up (closed), 1 points down (open), animated between.
     chevron: f32,
     chevron_anim: Option<(f32, f32, Instant)>,
+    /// Each window's app ID, looked up once (asking costs a COM call).
+    app_ids: HashMap<isize, Option<String>>,
+    /// Windows asking for attention (HSHELL_FLASH) until they're activated.
+    flashing: Vec<HWND>,
 }
 
 /// An app icon being dragged along the dock.
@@ -164,9 +182,16 @@ struct Anim {
 thread_local! {
     static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
     static HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
-    /// Whether the app in front was maximized, to spot maximize/restore.
-    static FRONT_ZOOMED: Cell<bool> = const { Cell::new(false) };
+    /// The "SHELLHOOK" message the shell sends the dock.
+    static SHELL_MSG: Cell<u32> = const { Cell::new(0) };
+    /// The zoom watcher thread's hook on the app in front's moves.
+    static LOC_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(HWINEVENTHOOK(std::ptr::null_mut())) };
 }
+
+/// Whether the app in front is full screen, as last seen (shared with the
+/// zoom watcher thread).
+static ZOOMED: AtomicBool = AtomicBool::new(false);
+static ZOOM_TARGET: AtomicIsize = AtomicIsize::new(0);
 
 fn with<R>(f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
     DOCK.with(|d| d.try_borrow_mut().ok().and_then(|mut d| d.as_mut().map(f)))
@@ -259,12 +284,13 @@ pub fn create(hinst: HINSTANCE) {
                 autohidden: false,
                 peek: false,
                 anim: None,
-                status: status::read(true, Net::Offline),
-                status_ticks: 0,
+                status: Status::empty(),
                 drag: None,
                 config: None,
                 chevron: 0.0,
                 chevron_anim: None,
+                app_ids: HashMap::new(),
+                flashing: Vec::new(),
             })
         });
         // Watch windows opening, closing, minimizing and taking focus.
@@ -281,6 +307,12 @@ pub fn create(hinst: HINSTANCE) {
             }
         });
         media::start(hwnd, WM_DOCK_MEDIA);
+        status::watch(hwnd, WM_DOCK_STATUS);
+        update_status();
+        // The shell's own notices: a window asking for attention (flash).
+        SHELL_MSG.with(|m| m.set(RegisterWindowMessageW(w!("SHELLHOOK"))));
+        let _ = RegisterShellHookWindow(hwnd);
+        start_zoom_watch(hwnd);
     }
 }
 
@@ -302,11 +334,11 @@ pub fn set_enabled(on: bool) {
     let Some(hwnd) = hwnd else { return };
     unsafe {
         if on {
-            SetTimer(Some(hwnd), TIMER_SLOW, 2000, None);
-            SetTimer(Some(hwnd), TIMER_ZOOM, 250, None);
+            SetTimer(Some(hwnd), TIMER_SLOW, SAFETY_REFRESH_MS, None);
+            SetTimer(Some(hwnd), TIMER_CLOCK, ms_to_next_minute(), None);
             refresh();
         } else {
-            for t in [TIMER_SLOW, TIMER_ANIM, TIMER_PEEK, TIMER_ZOOM] {
+            for t in [TIMER_SLOW, TIMER_ANIM, TIMER_PEEK, TIMER_ZOOM, TIMER_CLOCK] {
                 let _ = KillTimer(Some(hwnd), t);
             }
             with(|d| d.anim = None);
@@ -418,15 +450,69 @@ fn start_anchor() -> Option<(i32, i32)> {
     })
 }
 
+/// Milliseconds until the clock's minute turns over.
+fn ms_to_next_minute() -> u32 {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (60 - t.wSecond as u32) * 1000 - (t.wMilliseconds as u32).min(999) + 20
+}
+
 /// Notices the app in front going full screen or back (a game starting,
-/// F11 in a browser). A cheap check a few times a second; watching every
-/// window move system-wide instead floods Glint with events.
-fn check_front_zoom(hwnd: HWND) {
-    let full = front_state(unsafe { GetForegroundWindow() }).0;
-    if FRONT_ZOOMED.with(|z| z.replace(full)) != full {
-        refresh();
+/// F11 in a browser), on a thread of its own: it follows the foreground
+/// window and watches only that app's moves, so neither a flood of events
+/// nor a polling timer reaches the dock. The dock hears only of a change.
+fn start_zoom_watch(dock: HWND) {
+    ZOOM_TARGET.store(dock.0 as isize, Ordering::Relaxed);
+    std::thread::spawn(|| unsafe {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_zoom_event), 0, 0, flags);
+        follow_foreground();
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+/// (Zoom watcher thread.) Moves the move-watch to the app now in front.
+unsafe fn follow_foreground() {
+    let fg = GetForegroundWindow();
+    let old = LOC_HOOK.with(|h| h.replace(HWINEVENTHOOK::default()));
+    if !old.is_invalid() {
+        let _ = UnhookWinEvent(old);
     }
-    let _ = hwnd;
+    let mut pid = 0u32;
+    if !fg.is_invalid() {
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+    }
+    if pid != 0 && pid != std::process::id() {
+        let h = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_zoom_event), pid, 0, WINEVENT_OUTOFCONTEXT);
+        LOC_HOOK.with(|c| c.set(h));
+    }
+    check_zoom(fg);
+}
+
+fn check_zoom(fg: HWND) {
+    let full = front_state(fg).0;
+    if ZOOMED.swap(full, Ordering::Relaxed) != full {
+        let dock = ZOOM_TARGET.load(Ordering::Relaxed);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(dock as *mut _)), WM_DOCK_ZOOM, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn on_zoom_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        follow_foreground();
+        return;
+    }
+    if id_object != OBJID_WINDOW.0 || id_child != 0 {
+        return;
+    }
+    let fg = GetForegroundWindow();
+    if hwnd == fg {
+        check_zoom(fg);
+    }
 }
 
 unsafe extern "system" fn on_win_event(
@@ -564,8 +650,14 @@ fn pinned_items(cfg: &Config, names: &mut HashMap<String, String>) -> Vec<AppIte
 /// Rebuilds the item list from the pinned apps and the open windows, then
 /// resizes and repaints. Also steps aside for full-screen apps.
 pub fn refresh() {
-    let Some((cfg, enabled, mut names, mut order)) = with(|d| {
-        (d.config.clone(), d.enabled, std::mem::take(&mut d.names), std::mem::take(&mut d.running_order))
+    let Some((cfg, enabled, mut names, mut order, mut ids)) = with(|d| {
+        (
+            d.config.clone(),
+            d.enabled,
+            std::mem::take(&mut d.names),
+            std::mem::take(&mut d.running_order),
+            std::mem::take(&mut d.app_ids),
+        )
     }) else {
         return;
     };
@@ -574,14 +666,17 @@ pub fn refresh() {
         with(|d| {
             d.names = names;
             d.running_order = order;
+            d.app_ids = ids;
         });
         return;
     }
+    let windows = layout::app_windows();
+    ids.retain(|h, _| windows.iter().any(|w| w.hwnd.0 as isize == *h));
 
     let mut items = pinned_items(&cfg, &mut names);
     let mut running: Vec<AppItem> = Vec::new();
-    for w in layout::app_windows() {
-        let aumid = icons::window_app_id(w.hwnd).map(|a| a.to_lowercase());
+    for w in windows {
+        let aumid = ids.entry(w.hwnd.0 as isize).or_insert_with(|| icons::window_app_id(w.hwnd).map(|a| a.to_lowercase())).clone();
         let aumid_key = aumid.as_ref().map(|a| format!("aumid:{a}"));
         let frame_host = w.exe.ends_with("applicationframehost.exe");
         let found = items
@@ -617,11 +712,11 @@ pub fn refresh() {
     let scale = layout::primary_scale() * cfg.dock_size;
     let fg = unsafe { GetForegroundWindow() };
     let (mut fullscreen, maximized) = front_state(fg);
+    ZOOMED.store(fullscreen, Ordering::Relaxed);
     // "Hide for full-screen apps" off: the dock stays even over games.
     if !cfg.dock_autohide {
         fullscreen = false;
     }
-    FRONT_ZOOMED.with(|z| z.set(fullscreen));
 
     // Fonts and icons depend on the screen scale.
     let missing: Vec<String> = with(|d| {
@@ -651,7 +746,11 @@ pub fn refresh() {
     let Some(hwnd) = with(|d| {
         d.names = names;
         d.running_order = order;
+        d.app_ids = ids;
+        d.flashing.retain(|h| unsafe { IsWindow(Some(*h)).as_bool() });
         d.icons.extend(loaded);
+        // Let go of icons for apps that left the dock.
+        d.icons.retain(|k, _| items.iter().any(|i| i.icon_target.to_lowercase() == *k));
         d.items = items;
         d.hidden_for_fullscreen = fullscreen;
         if d.autohidden != maximized {
@@ -674,15 +773,10 @@ pub fn refresh() {
     place(hwnd);
 }
 
-/// Re-reads volume, battery and (every few rounds) the network.
+/// Re-reads volume and battery, and the network if it changed.
 fn update_status() {
-    let Some((ticks, net)) = with(|d| {
-        d.status_ticks = d.status_ticks.wrapping_add(1);
-        (d.status_ticks, d.status.net)
-    }) else {
-        return;
-    };
-    let s = status::read(ticks % 3 == 0, net);
+    let Some(last) = with(|d| d.status.clone()) else { return };
+    let s = status::read(false, Some(&last));
     with(|d| d.status = s);
 }
 
@@ -975,13 +1069,14 @@ fn click(spot: Spot) {
 
 /// The latest volume / network / battery readings (for the tray popup).
 pub fn status_snapshot() -> Status {
-    with(|d| d.status.clone()).unwrap_or_else(|| status::read(false, Net::Offline))
+    with(|d| d.status.clone()).unwrap_or_else(|| status::read(false, None))
 }
 
 /// Volume changed from a panel: read it again and repaint.
 pub fn status_changed() {
     update_status();
     repaint();
+    tray::repaint_popup(true);
 }
 
 /// Re-reads the open windows shortly (a preview closed one).
@@ -1482,11 +1577,23 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             match wp.0 {
                 TIMER_ANIM => animate(hwnd),
                 TIMER_PEEK => peek_tick(hwnd),
-                TIMER_ZOOM => check_front_zoom(hwnd),
+                TIMER_ZOOM => {
+                    // From before 0.5.10; the zoom watcher does this now.
+                    let _ = KillTimer(Some(hwnd), TIMER_ZOOM);
+                }
                 TIMER_CHEVRON => chevron_tick(hwnd),
                 TIMER_REFRESH => {
                     let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
                     refresh();
+                    tray::keep_on_top();
+                }
+                TIMER_CLOCK => {
+                    SetTimer(Some(hwnd), TIMER_CLOCK, ms_to_next_minute(), None);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                TIMER_STATUS => {
+                    let _ = KillTimer(Some(hwnd), TIMER_STATUS);
+                    status_changed();
                 }
                 _ => {
                     update_status();
@@ -1519,6 +1626,49 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_DOCK_MEDIA => {
             update_media(true);
+            crate::widgets::media_changed();
+            LRESULT(0)
+        }
+        WM_DOCK_STATUS => {
+            // Changes come in bursts (a volume drag): read once they settle.
+            SetTimer(Some(hwnd), TIMER_STATUS, 60, None);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            SetTimer(Some(hwnd), TIMER_STATUS, 60, None);
+            LRESULT(1)
+        }
+        WM_DOCK_ZOOM => {
+            refresh();
+            LRESULT(0)
+        }
+        m if m != 0 && m == SHELL_MSG.with(|s| s.get()) => {
+            let target = HWND(lp.0 as *mut _);
+            match wp.0 as u32 {
+                SH_FLASH => {
+                    let added = with(|d| {
+                        let new = !d.flashing.contains(&target) && d.items.iter().any(|i| i.windows.contains(&target));
+                        if new {
+                            d.flashing.push(target);
+                        }
+                        new
+                    });
+                    if added == Some(true) {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                SH_ACTIVATED | SH_DESTROYED | SH_RUDE_ACTIVATED => {
+                    if with(|d| {
+                        let n = d.flashing.len();
+                        d.flashing.retain(|h| *h != target);
+                        n != d.flashing.len()
+                    }) == Some(true)
+                    {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                _ => {}
+            }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -1626,6 +1776,7 @@ unsafe fn paint(hwnd: HWND) {
     let old = SelectObject(mem, bmp.into());
     SetBkMode(mem, TRANSPARENT);
     fill(mem, rc, BG);
+    let shapes = crate::gfx::batch(mem);
     let start_open = crate::search::is_visible();
 
     DOCK.with(|d| {
@@ -1675,6 +1826,12 @@ unsafe fn paint(hwnd: HWND) {
             let it = &d.items[i];
             if d.hover == Some(Spot::App(i)) {
                 hover_bg(*r);
+            }
+            // Asking for attention: an amber ring until it's opened.
+            if it.windows.iter().any(|w| d.flashing.contains(w)) {
+                let inset = px(2.0);
+                let ring = RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset };
+                crate::gfx::round_outline(mem, ring, px(9.0), ACCENT, (1.5 * s).max(1.0));
             }
             let ix = r.left + (r.right - r.left - icon_px) / 2;
             let iy = r.top + (r.bottom - r.top - icon_px) / 2 - px(1.0);
@@ -1751,6 +1908,7 @@ unsafe fn paint(hwnd: HWND) {
         text(mem, &status::clock_text(), g.clock, f.clock, if calendar_open { ACCENT } else { TEXT }, DT_CENTER);
     });
 
+    drop(shapes);
     let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
     SelectObject(mem, old);
     let _ = DeleteObject(bmp.into());

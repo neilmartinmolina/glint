@@ -2,16 +2,36 @@
 // Copyright (c) 2026 neilmartinmolina. MIT License, see LICENSE.
 
 //! Volume, network, battery and clock for the dock's status area.
+//!
+//! The readings are taken when Windows says something changed (`watch`),
+//! not on a timer: volume and output device through Core Audio callbacks,
+//! the network through IP Helper and WLAN notifications, battery and power
+//! through the dock window's WM_POWERBROADCAST.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+use windows::core::{implement, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, PROPERTYKEY, WPARAM};
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
+use windows::Win32::Media::Audio::{
+    eConsole, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, NotifyIpInterfaceChange, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+    GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IPINTERFACE_ROW,
+    MIB_NOTIFICATION_TYPE,
+};
+use windows::Win32::NetworkManagement::WiFi::{
+    WlanOpenHandle, WlanRegisterNotification, L2_NOTIFICATION_DATA, WLAN_NOTIFICATION_SOURCES,
+    WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_MSM,
+};
+use windows::Win32::System::Power::RegisterPowerSettingNotification;
+use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, GUID_POWER_SAVING_STATUS};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, DEVICE_NOTIFY_WINDOW_HANDLE};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
@@ -32,13 +52,136 @@ pub struct Status {
     pub net: Net,
     /// Percent and whether it's plugged in; None without a battery.
     pub battery: Option<(u8, bool)>,
+    /// Wi-Fi signal, 0–100, while on Wi-Fi.
+    pub signal: Option<u32>,
+    /// Energy saver is on.
+    pub saver: bool,
+}
+
+impl Status {
+    pub fn empty() -> Status {
+        Status { volume: None, muted: false, net: Net::Offline, battery: None, signal: None, saver: false }
+    }
 }
 
 thread_local! {
     static ENDPOINT: RefCell<Option<IAudioEndpointVolume>> = const { RefCell::new(None) };
+    /// The volume callback registered on ENDPOINT, to unregister with it.
+    static VOLUME_CB: RefCell<Option<IAudioEndpointVolumeCallback>> = const { RefCell::new(None) };
+    /// Kept alive so the default-device callback keeps coming.
+    static DEVICES: RefCell<Option<(IMMDeviceEnumerator, IMMNotificationClient)>> = const { RefCell::new(None) };
+}
+
+// Where change notices go (they arrive on Windows' own threads).
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+static TARGET_MSG: AtomicU32 = AtomicU32::new(0);
+/// The default output device changed: look the endpoint up again.
+static DEVICE_CHANGED: AtomicBool = AtomicBool::new(false);
+/// The network changed: re-read it.
+static NET_CHANGED: AtomicBool = AtomicBool::new(true);
+
+fn ping() {
+    let h = TARGET.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), TARGET_MSG.load(Ordering::Relaxed), WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeWatch;
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeWatch_Impl {
+    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+        ping();
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceWatch;
+
+impl IMMNotificationClient_Impl for DeviceWatch_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eConsole {
+            DEVICE_CHANGED.store(true, Ordering::Relaxed);
+            ping();
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn on_ip_change(_: *const std::ffi::c_void, _: *const MIB_IPINTERFACE_ROW, _: MIB_NOTIFICATION_TYPE) {
+    NET_CHANGED.store(true, Ordering::Relaxed);
+    ping();
+}
+
+unsafe extern "system" fn on_wlan(data: *mut L2_NOTIFICATION_DATA, _: *mut std::ffi::c_void) {
+    let Some(d) = data.as_ref() else { return };
+    // 7 and 8: scans finishing, which happen on their own all the time.
+    if d.NotificationSource == WLAN_NOTIFICATION_SOURCE_ACM && matches!(d.NotificationCode, 7 | 8) {
+        return;
+    }
+    NET_CHANGED.store(true, Ordering::Relaxed);
+    ping();
+}
+
+/// Starts watching for changes; each one posts `msg` to `hwnd` (the dock
+/// coalesces them and calls `read`). Battery and power arrive as
+/// WM_POWERBROADCAST on `hwnd` itself.
+pub fn watch(hwnd: HWND, msg: u32) {
+    TARGET.store(hwnd.0 as isize, Ordering::Relaxed);
+    TARGET_MSG.store(msg, Ordering::Relaxed);
+    unsafe {
+        if let Ok(devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            let client: IMMNotificationClient = DeviceWatch.into();
+            if devices.RegisterEndpointNotificationCallback(&client).is_ok() {
+                DEVICES.with(|d| *d.borrow_mut() = Some((devices, client)));
+            }
+        }
+        let _ = endpoint();
+        let mut h = HANDLE::default();
+        let _ = NotifyIpInterfaceChange(AF_UNSPEC, Some(on_ip_change), None, false, &mut h);
+        // A WLAN handle of its own, kept for Glint's life.
+        let mut version = 0u32;
+        let mut wlan = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut version, &mut wlan) == 0 {
+            let src = WLAN_NOTIFICATION_SOURCES(WLAN_NOTIFICATION_SOURCE_ACM.0 | WLAN_NOTIFICATION_SOURCE_MSM.0);
+            let _ = WlanRegisterNotification(wlan, src, true, Some(on_wlan), None, None, None);
+        }
+        for guid in [&GUID_BATTERY_PERCENTAGE_REMAINING, &GUID_ACDC_POWER_SOURCE, &GUID_POWER_SAVING_STATUS] {
+            let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), guid, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
+    }
+}
+
+fn forget_endpoint() {
+    let old = ENDPOINT.with(|slot| slot.borrow_mut().take());
+    let cb = VOLUME_CB.with(|c| c.borrow_mut().take());
+    if let (Some(e), Some(cb)) = (old, cb) {
+        unsafe {
+            let _ = e.UnregisterControlChangeNotify(&cb);
+        }
+    }
 }
 
 fn endpoint() -> Option<IAudioEndpointVolume> {
+    if DEVICE_CHANGED.swap(false, Ordering::Relaxed) {
+        forget_endpoint();
+    }
     if let Some(e) = ENDPOINT.with(|e| e.borrow().clone()) {
         return Some(e);
     }
@@ -47,26 +190,43 @@ fn endpoint() -> Option<IAudioEndpointVolume> {
         let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
         device.Activate(CLSCTX_ALL, None).ok()?
     };
+    if TARGET.load(Ordering::Relaxed) != 0 {
+        let cb: IAudioEndpointVolumeCallback = VolumeWatch.into();
+        if unsafe { e.RegisterControlChangeNotify(&cb) }.is_ok() {
+            VOLUME_CB.with(|c| *c.borrow_mut() = Some(cb));
+        }
+    }
     ENDPOINT.with(|slot| *slot.borrow_mut() = Some(e.clone()));
     Some(e)
 }
 
-/// The current readings. Cheap enough to call every couple of seconds.
-pub fn read(check_network: bool, last_net: Net) -> Status {
+/// The current readings. The network is re-read when it changed since the
+/// last call (or `check_network`); otherwise it's carried over from `last`.
+pub fn read(check_network: bool, last: Option<&Status>) -> Status {
     let (volume, muted) = match endpoint() {
         Some(e) => unsafe {
             match (e.GetMasterVolumeLevelScalar(), e.GetMute()) {
                 (Ok(v), Ok(m)) => (Some(v), m.as_bool()),
                 _ => {
                     // The output device changed: look it up again next time.
-                    ENDPOINT.with(|slot| *slot.borrow_mut() = None);
+                    forget_endpoint();
                     (None, false)
                 }
             }
         },
         None => (None, false),
     };
-    Status { volume, muted, net: if check_network { network() } else { last_net }, battery: battery() }
+    let fresh = NET_CHANGED.swap(false, Ordering::Relaxed) || check_network || last.is_none();
+    let (net, signal) = match last {
+        Some(l) if !fresh => (l.net, l.signal),
+        _ => {
+            let net = network();
+            let signal = if net == Net::WiFi { crate::wifi::current().map(|(_, s)| s) } else { None };
+            (net, signal)
+        }
+    };
+    let (battery, saver) = power();
+    Status { volume, muted, net, battery, signal, saver }
 }
 
 /// Nudges the volume by `delta` (0.0–1.0 scale), unmuting.
@@ -81,14 +241,19 @@ pub fn change_volume(delta: f32) {
     }
 }
 
-fn battery() -> Option<(u8, bool)> {
+/// The battery (percent, plugged in), if there is one, and energy saver.
+fn power() -> (Option<(u8, bool)>, bool) {
     let mut s = SYSTEM_POWER_STATUS::default();
-    unsafe { GetSystemPowerStatus(&mut s).ok()? };
-    // 128: no battery; 255: unknown.
-    if s.BatteryFlag & 128 != 0 || s.BatteryFlag == 255 || s.BatteryLifePercent > 100 {
-        return None;
+    if unsafe { GetSystemPowerStatus(&mut s) }.is_err() {
+        return (None, false);
     }
-    Some((s.BatteryLifePercent, s.ACLineStatus == 1))
+    // 128: no battery; 255: unknown.
+    let battery = if s.BatteryFlag & 128 != 0 || s.BatteryFlag == 255 || s.BatteryLifePercent > 100 {
+        None
+    } else {
+        Some((s.BatteryLifePercent, s.ACLineStatus == 1))
+    };
+    (battery, s.SystemStatusFlag == 1)
 }
 
 /// Wi-Fi, wired or offline, from the adapters that are up and have a

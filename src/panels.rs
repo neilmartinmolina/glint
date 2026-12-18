@@ -1152,6 +1152,8 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_DESTROY => {
+            // Settings is the heaviest window: hand its memory back after.
+            util::trim_memory();
             if with(|p| p.capture.is_some()).unwrap_or(false) {
                 crate::resume_hotkeys();
             }

@@ -286,6 +286,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     result = 1;
                 }
                 crate::dock::refresh_tray();
+                repaint_popup(false);
             }
         }
         return LRESULT(result as isize);
@@ -407,6 +408,22 @@ pub fn click(icon: &TrayIcon, right: bool, at: POINT) {
 
 // --- The popup with the icons (the dock's ^ button) ----------------------
 
+/// Redraws the popup if it's open (an icon or a reading changed), with a
+/// fresh look at the Wi-Fi when `status` says the readings moved.
+pub fn repaint_popup(status: bool) {
+    if !popup_visible() {
+        return;
+    }
+    if status {
+        refresh_wifi();
+    }
+    if let Some(p) = with(|t| t.popup) {
+        unsafe {
+            let _ = InvalidateRect(Some(p), None, false);
+        }
+    }
+}
+
 pub fn popup_visible() -> bool {
     with(|t| unsafe { IsWindowVisible(t.popup).as_bool() }).unwrap_or(false)
 }
@@ -427,9 +444,6 @@ pub fn toggle_popup(anchor: (i32, i32), _dock_scale: f32) {
     }) else {
         return;
     };
-    unsafe {
-        SetTimer(Some(popup), 1, 2000, None);
-    }
     let n = icons().len();
     let rows = n.div_ceil(COLS);
     let w = ((2.0 * PAD + COLS as f32 * CELL) * scale).round() as i32;
@@ -609,6 +623,7 @@ pub fn hide_popup() {
             let _ = KillTimer(Some(p), 1);
             let _ = ShowWindow(p, SW_HIDE);
         }
+        crate::util::trim_memory();
     }
     crate::dock::popups_changed();
 }
@@ -729,9 +744,8 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(0)
         }
         WM_TIMER => {
-            // Signal, volume and battery change while it's open.
-            refresh_wifi();
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            // Left from before 0.5.10's change notices.
+            let _ = KillTimer(Some(hwnd), wp.0);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
