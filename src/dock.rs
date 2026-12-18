@@ -75,7 +75,9 @@ const MEDIA_W: f32 = 250.0;
 const BUTTON: f32 = 32.0;
 const TRAY_W: f32 = 34.0;
 /// Each icon in the status pill, and the pill's padding on each side.
-const PILL_ICON: f32 = 30.0;
+const PILL_ICON: f32 = 32.0;
+/// Space between the pill's icons.
+const PILL_GAP: f32 = 6.0;
 const PILL_PAD: f32 = 8.0;
 /// Between ^, the pill and the clock (no separators there).
 const GROUP_GAP: f32 = 4.0;
@@ -1092,7 +1094,7 @@ fn geometry(d: &Dock) -> Geometry {
     if c.is_none_or(|c| c.status_pill) {
         x += gap;
         let n = if d.status.battery.is_some() { 3.0 } else { 2.0 };
-        let pill = box_at(x, px(2.0 * PILL_PAD + n * PILL_ICON));
+        let pill = box_at(x, px(2.0 * PILL_PAD + n * PILL_ICON + (n - 1.0) * PILL_GAP));
         x = pill.right;
         g.status = Some(pill);
     }
@@ -1231,7 +1233,9 @@ fn spot_at(d: &Dock, x: i32, y: i32) -> Option<Spot> {
     }
     if let Some(p) = g.status.filter(inside) {
         let n = if d.status.battery.is_some() { 3 } else { 2 };
-        let i = pill_slots(&p, d.scale, n).iter().position(|r| x < r.right).unwrap_or(n - 1);
+        // Half the gap counts for each neighbour: hovering never falls between icons.
+        let half_gap = (PILL_GAP * d.scale / 2.0).round() as i32;
+        let i = pill_slots(&p, d.scale, n).iter().position(|r| x < r.right + half_gap).unwrap_or(n - 1);
         return Some(Spot::Status(i as u8));
     }
     None
@@ -1240,9 +1244,10 @@ fn spot_at(d: &Dock, x: i32, y: i32) -> Option<Spot> {
 /// The pill's icon spots, side by side and centred in it.
 fn pill_slots(pill: &RECT, scale: f32, n: usize) -> Vec<RECT> {
     let w = (PILL_ICON * scale).round() as i32;
-    let total = w * n as i32;
+    let gap = (PILL_GAP * scale).round() as i32;
+    let total = w * n as i32 + gap * (n as i32 - 1);
     let left = (pill.left + pill.right - total) / 2;
-    (0..n as i32).map(|i| RECT { left: left + i * w, right: left + (i + 1) * w, ..*pill }).collect()
+    (0..n as i32).map(|i| RECT { left: left + i * (w + gap), right: left + i * (w + gap) + w, ..*pill }).collect()
 }
 
 // --- Clicks --------------------------------------------------------------
@@ -2253,7 +2258,7 @@ unsafe fn paint(hwnd: HWND) {
             let st = &d.status;
             let n = if st.battery.is_some() { 3 } else { 2 };
             let slots = pill_slots(&pill, s, n);
-            let size = 19.0 * s;
+            let size = 21.5 * s;
             let mid = |r: &RECT| ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
             let (wx, wy) = mid(&slots[0]);
             match st.net {
