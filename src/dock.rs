@@ -1302,14 +1302,15 @@ fn click(spot: Spot) {
             repaint();
         }
         Spot::Status(_) => {
-            // Quick settings' right edge lines up with the pill's.
+            // Quick settings sits centred over the pill.
             let Some(anchor) = with(|d| {
                 let g = geometry(d);
                 let mut r = RECT::default();
                 unsafe {
                     let _ = GetWindowRect(d.hwnd, &mut r);
                 }
-                g.status.map(|p| (r.left + p.right, r.top - (MARGIN * d.scale) as i32))
+                // Centred over the Wi-Fi, sound and battery group.
+                g.status.map(|p| (r.left + (p.left + p.right) / 2, r.top - (MARGIN * d.scale) as i32))
             })
             .flatten() else {
                 return;
@@ -2273,7 +2274,7 @@ unsafe fn paint(hwnd: HWND) {
             crate::sysicons::speaker(mem, vx, vy, size, st.volume, st.muted, color, UNLIT);
             if let (Some((pct, plugged)), Some(r)) = (st.battery, slots.get(2)) {
                 let (bx, by) = mid(r);
-                crate::sysicons::battery(mem, bx, by, size, pct, plugged, color, UNLIT);
+                crate::sysicons::battery(mem, bx, by, size, pct, plugged, st.saver, color);
             }
         }
         let calendar_open = flyouts::visible_kind() == Some(Kind::Calendar);

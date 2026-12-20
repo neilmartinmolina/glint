@@ -521,7 +521,8 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             // Back where it was opened from, in the same spot.
             let (anchor, from_quick) = with(|f| (f.anchor, f.from_quick)).unwrap_or_default();
             if from_quick {
-                crate::quick::show(anchor);
+                let _ = anchor;
+                crate::quick::reopen();
             } else {
                 crate::tray::toggle_popup(anchor, 1.0);
             }

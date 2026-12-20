@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::flyouts::{self, Kind};
@@ -32,6 +32,8 @@ use crate::{brightness, procs, util};
 const WM_QUICK_RADIOS: u32 = WM_APP + 40;
 const WM_QUICK_BRIGHTNESS: u32 = WM_APP + 41;
 const WM_QUICK_BT: u32 = WM_APP + 42;
+/// From the password box: Enter (wparam 1) or Esc (0).
+const WM_QUICK_JOIN: u32 = WM_APP + 43;
 /// While the Wi-Fi page is open: re-read the networks.
 const TIMER_WIFI: usize = 1;
 
@@ -92,11 +94,42 @@ enum Hit {
     Dot(usize),
     /// A list page's on/off switch (Wi-Fi, Bluetooth).
     Switch,
-    /// The connected network's Disconnect button.
-    Disconnect,
     /// "More … settings" at the bottom of a list page.
     Link,
+    /// Look again: networks, or new Bluetooth devices.
+    Refresh,
+    /// Connect with the password typed.
+    Join,
 }
+
+/// One row of a list page (Wi-Fi, Bluetooth, Accessibility).
+#[derive(Clone, Debug, PartialEq)]
+enum Item {
+    Access(usize),
+    /// A network, by index into `networks`.
+    Net(usize),
+    /// The password box under the network being joined.
+    Password,
+    /// A paired Bluetooth device / a new one, by index.
+    Paired(usize),
+    New(usize),
+    Header(&'static str),
+    Note(String),
+}
+
+impl Item {
+    fn height(&self) -> f32 {
+        match self {
+            Item::Header(_) => 30.0,
+            Item::Note(_) => 40.0,
+            _ => PAGE_ROW,
+        }
+    }
+}
+
+/// Most paired and new Bluetooth devices listed.
+const MAX_PAIRED: usize = 5;
+const MAX_NEW: usize = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slider {
@@ -128,6 +161,16 @@ struct Quick {
     networks: Vec<crate::wifi::Network>,
     /// A note on the Wi-Fi page ("Connecting to …").
     message: Option<String>,
+    /// The network whose password is being typed, and the password box.
+    joining: Option<String>,
+    password: Option<HWND>,
+    edit_brush: HBRUSH,
+    /// Where the panel was opened from: centred over this x, its bottom
+    /// at this y.
+    center: (i32, i32),
+    /// A network Glint just saved a password for, and when: if it hasn't
+    /// connected after a while, the password was likely wrong.
+    joined: Option<(String, std::time::Instant)>,
 }
 
 thread_local! {
@@ -172,6 +215,7 @@ pub fn create(hinst: HINSTANCE) {
         let border = LINE;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&border as *const COLORREF).cast(), 4);
         radios::notify_to(hwnd, WM_QUICK_RADIOS);
+        crate::bt::notify_to(hwnd, WM_QUICK_BT);
         Q.with(|c| {
             *c.borrow_mut() = Some(Quick {
                 hwnd,
@@ -187,6 +231,11 @@ pub fn create(hinst: HINSTANCE) {
                 fonts: None,
                 networks: Vec::new(),
                 message: None,
+                joining: None,
+                password: None,
+                edit_brush: CreateSolidBrush(ROW_SEL),
+                center: (0, 0),
+                joined: None,
             })
         });
     }
@@ -196,7 +245,8 @@ pub fn visible() -> bool {
     with(|q| unsafe { IsWindowVisible(q.hwnd).as_bool() }).unwrap_or(false)
 }
 
-/// Opens the panel with its bottom-right corner at `anchor`, or closes it.
+/// Opens the panel centred over `anchor.0`, its bottom at `anchor.1`, or
+/// closes it.
 pub fn toggle(anchor: (i32, i32)) {
     if visible() {
         hide();
@@ -205,9 +255,17 @@ pub fn toggle(anchor: (i32, i32)) {
     }
 }
 
-/// Opens it (on its main page), e.g. coming back from the Wi-Fi list.
+/// Opens it again where it was last (coming back from the battery page).
+pub fn reopen() {
+    if let Some(c) = with(|q| q.center) {
+        show(c);
+    }
+}
+
+/// Opens it (on its main page).
 pub fn show(anchor: (i32, i32)) {
     let Some(hwnd) = with(|q| {
+        q.center = anchor;
         q.anchor = anchor;
         q.page = Page::Main;
         q.tile_page = 0;
@@ -241,6 +299,7 @@ fn sorted_networks() -> Vec<crate::wifi::Network> {
 
 pub fn hide() {
     let Some(hwnd) = with(|q| q.hwnd) else { return };
+    close_password();
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = KillTimer(Some(hwnd), TIMER_WIFI);
@@ -334,14 +393,46 @@ const ACCESS_ROWS: [(&str, &str); 4] = [
     (glyphs::PUSH_PIN, "Sticky keys"),
 ];
 
-/// How many rows a list page has.
-fn page_rows(q: &Quick) -> usize {
+/// The rows of the open list page.
+fn items(q: &Quick) -> Vec<Item> {
+    let mut v = Vec::new();
     match q.page {
-        Page::Main => 0,
-        Page::Access => ACCESS_ROWS.len(),
-        Page::WiFi => q.networks.len().min(MAX_ROWS),
-        Page::Bluetooth => crate::bt::devices().map(|d| d.len()).unwrap_or(0).min(MAX_ROWS),
+        Page::Main => {}
+        Page::Access => v.extend((0..ACCESS_ROWS.len()).map(Item::Access)),
+        Page::WiFi => {
+            if !tile_on(q, Tile::WiFi) {
+                v.push(Item::Note("Wi-Fi is off".into()));
+            } else if q.networks.is_empty() {
+                v.push(Item::Note("Looking for networks\u{2026}".into()));
+            }
+            for (i, n) in q.networks.iter().enumerate().take(MAX_ROWS) {
+                v.push(Item::Net(i));
+                if q.joining.as_deref() == Some(n.ssid.as_str()) {
+                    v.push(Item::Password);
+                }
+            }
+        }
+        Page::Bluetooth => {
+            if !tile_on(q, Tile::Bluetooth) {
+                v.push(Item::Note("Bluetooth is off".into()));
+                return v;
+            }
+            let st = crate::bt::state();
+            v.push(Item::Header("Paired"));
+            match &st.paired {
+                None => v.push(Item::Note("Looking\u{2026}".into())),
+                Some(p) if p.is_empty() => v.push(Item::Note("No paired devices".into())),
+                Some(p) => v.extend((0..p.len().min(MAX_PAIRED)).map(Item::Paired)),
+            }
+            v.push(Item::Header("New devices"));
+            if st.new.is_empty() {
+                v.push(Item::Note(if st.scanning { "Searching nearby\u{2026}".into() } else { "None found. Refresh to look again".into() }));
+            } else {
+                v.extend((0..st.new.len().min(MAX_NEW)).map(Item::New));
+            }
+        }
     }
+    v
 }
 
 /// Content height at 100%.
@@ -355,23 +446,43 @@ fn height(q: &Quick) -> f32 {
             PAD + rows * (TILE_H + LABEL_H) + (rows - 1.0) * ROW_GAP + dots + 8.0 + 8.0 + sliders * SLIDER_H + 8.0 + PAD + FOOTER_H
         }
         _ => {
-            let rows = page_rows(q).max(1) as f32;
+            let rows: f32 = items(q).iter().map(|i| i.height()).sum();
             let link = if q.page == Page::Access { 0.0 } else { PAGE_ROW };
-            PAD + HEADER_H + 8.0 + rows * PAGE_ROW + link + PAD + FOOTER_H
+            PAD + HEADER_H + 8.0 + rows + link + PAD + FOOTER_H
         }
     }
 }
 
 fn resize(hwnd: HWND) {
-    let Some((anchor, h)) = with(|q| (q.anchor, height(q))) else { return };
+    let Some((anchor, h)) = with(|q| (q.center, height(q))) else { return };
     let s = scale_of(hwnd);
     let (w, h) = ((W * s).round() as i32, (h * s).round() as i32);
     let m = crate::layout::primary_monitor_rect();
     let margin = (8.0 * s) as i32;
-    let x = (anchor.0 - w).clamp(m.left + margin, m.right - w - margin);
+    // Centred over the Wi-Fi, sound and battery group it came from.
+    let x = (anchor.0 - w / 2).clamp(m.left + margin, m.right - w - margin);
     let y = (anchor.1 - h).max(m.top + margin);
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+    }
+    place_password(hwnd);
+}
+
+/// Keeps the password box on its row when the list above it changes.
+fn place_password(hwnd: HWND) {
+    let Some((Some(edit), row, join)) = with(|q| {
+        let g = geo(hwnd, q);
+        (q.password, g.rows.iter().find(|(_, it)| *it == Item::Password).map(|r| r.0), g.join)
+    }) else {
+        return;
+    };
+    let (Some(row), Some(join)) = (row, join) else { return };
+    let s = scale_of(hwnd);
+    let px = |v: f32| (v * s).round() as i32;
+    let line = px(20.0);
+    let left = row.left + px(52.0);
+    unsafe {
+        let _ = SetWindowPos(edit, None, left, (row.top + row.bottom) / 2 - line / 2, join.left - px(16.0) - left, line, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -394,10 +505,12 @@ struct Geo {
     battery: Option<RECT>,
     gear: RECT,
     back: RECT,
-    rows: Vec<RECT>,
+    rows: Vec<(RECT, Item)>,
     switch: Option<RECT>,
+    refresh: Option<RECT>,
     link: Option<RECT>,
-    disconnect: Option<RECT>,
+    /// The Join button on the password row.
+    join: Option<RECT>,
 }
 
 fn geo(hwnd: HWND, q: &Quick) -> Geo {
@@ -465,23 +578,22 @@ fn geo(hwnd: HWND, q: &Quick) -> Geo {
             g.back = RECT { left: pad - px(6.0), top: pad + px(4.0), right: pad + px(28.0), bottom: pad + px(36.0) };
             if matches!(q.page, Page::WiFi | Page::Bluetooth) {
                 let cy = (g.back.top + g.back.bottom) / 2;
-                g.switch = Some(RECT { left: w - pad - px(44.0), top: cy - px(11.0), right: w - pad, bottom: cy + px(11.0) });
+                let sw = RECT { left: w - pad - px(44.0), top: cy - px(11.0), right: w - pad, bottom: cy + px(11.0) };
+                g.refresh = Some(RECT { left: sw.left - px(44.0), top: cy - px(16.0), right: sw.left - px(12.0), bottom: cy + px(16.0) });
+                g.switch = Some(sw);
             }
-            let top = pad + px(HEADER_H + 8.0);
-            let n = page_rows(q) as i32;
-            for i in 0..n {
-                let t = top + i * px(PAGE_ROW);
-                g.rows.push(RECT { left: pad - px(6.0), top: t, right: w - pad + px(6.0), bottom: t + px(PAGE_ROW - 4.0) });
-            }
-            if q.page == Page::WiFi {
-                if let Some(i) = q.networks.iter().take(MAX_ROWS).position(|n| n.connected) {
-                    let r = g.rows[i];
+            let mut t = pad + px(HEADER_H + 8.0);
+            for it in items(q) {
+                let h = px(it.height());
+                let r = RECT { left: pad - px(6.0), top: t, right: w - pad + px(6.0), bottom: t + h - px(4.0) };
+                if it == Item::Password {
                     let cy = (r.top + r.bottom) / 2;
-                    g.disconnect = Some(RECT { left: r.right - px(96.0), top: cy - px(14.0), right: r.right - px(8.0), bottom: cy + px(14.0) });
+                    g.join = Some(RECT { left: r.right - px(84.0), top: cy - px(15.0), right: r.right - px(8.0), bottom: cy + px(15.0) });
                 }
+                g.rows.push((r, it));
+                t += h;
             }
             if q.page != Page::Access {
-                let t = top + n.max(1) * px(PAGE_ROW);
                 g.link = Some(RECT { left: pad - px(6.0), top: t, right: w - pad + px(6.0), bottom: t + px(PAGE_ROW - 4.0) });
             }
         }
@@ -540,13 +652,20 @@ fn hit_test(hwnd: HWND, x: i32, y: i32) -> Option<Hit> {
                 if g.switch.as_ref().is_some_and(inside) {
                     return Some(Hit::Switch);
                 }
-                if g.disconnect.as_ref().is_some_and(inside) {
-                    return Some(Hit::Disconnect);
+                if g.refresh.as_ref().is_some_and(inside) {
+                    return Some(Hit::Refresh);
+                }
+                if g.join.as_ref().is_some_and(inside) {
+                    return Some(Hit::Join);
                 }
                 if g.link.as_ref().is_some_and(inside) {
                     return Some(Hit::Link);
                 }
-                g.rows.iter().position(inside).map(Hit::Row)
+                // Headers and notes don't do anything.
+                g.rows
+                    .iter()
+                    .position(|(r, it)| inside(r) && !matches!(it, Item::Header(_) | Item::Note(_) | Item::Password))
+                    .map(Hit::Row)
             }
         }
     })
@@ -586,6 +705,102 @@ fn set_slider_at(hwnd: HWND, which: Slider, x: i32) {
             crate::dock::status_changed();
         }
     }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// The password box: a dark edit control in the password row.
+fn open_password(hwnd: HWND) {
+    close_password();
+    let Some((rect, font)) = with(|q| {
+        let g = geo(hwnd, q);
+        let r = g.rows.iter().find(|(_, it)| *it == Item::Password).map(|r| r.0);
+        let join = g.join;
+        (r.zip(join), q.fonts.as_ref().map(|f| f.1.body))
+    }) else {
+        return;
+    };
+    let Some((row, join)) = rect else { return };
+    let s = scale_of(hwnd);
+    let px = |v: f32| (v * s).round() as i32;
+    let line = px(20.0);
+    let left = row.left + px(52.0);
+    unsafe {
+        let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok().map(Into::into);
+        let Ok(edit) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32),
+            left,
+            (row.top + row.bottom) / 2 - line / 2,
+            join.left - px(16.0) - left,
+            line,
+            Some(hwnd),
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+        if let Some(f) = font {
+            SendMessageW(edit, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
+        }
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(edit, Some(password_proc), 1, 0);
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
+        with(|q| q.password = Some(edit));
+    }
+}
+
+fn close_password() {
+    let edit = with(|q| {
+        q.joining = None;
+        q.password.take()
+    })
+    .flatten();
+    if let Some(e) = edit {
+        unsafe {
+            let _ = DestroyWindow(e);
+        }
+    }
+}
+
+/// Enter joins, Esc cancels.
+unsafe extern "system" fn password_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    if msg == WM_KEYDOWN && (wp.0 as u16 == VK_RETURN.0 || wp.0 as u16 == VK_ESCAPE.0) {
+        if let Ok(parent) = GetParent(hwnd) {
+            let _ = PostMessageW(Some(parent), WM_QUICK_JOIN, WPARAM((wp.0 as u16 == VK_RETURN.0) as usize), LPARAM(0));
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_CHAR && (wp.0 == 13 || wp.0 == 27) {
+        return LRESULT(0);
+    }
+    windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// Joins the network being typed for with the password typed.
+fn join(hwnd: HWND) {
+    let Some((ssid, edit, nets)) = with(|q| (q.joining.clone(), q.password, q.networks.clone())) else { return };
+    let (Some(ssid), Some(edit)) = (ssid, edit) else { return };
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetWindowTextW(edit, &mut buf) } as usize;
+    let pw = String::from_utf16_lossy(&buf[..n]);
+    let Some(net) = nets.into_iter().find(|n| n.ssid == ssid) else { return };
+    let ok = crate::wifi::join(&net, Some(&pw));
+    let msg = match &ok {
+        Ok(()) => format!("Connecting to {}\u{2026}", net.ssid),
+        Err(e) => e.clone(),
+    };
+    close_password();
+    with(|q| {
+        q.message = Some(msg);
+        if ok.is_ok() {
+            q.joined = Some((net.ssid.clone(), std::time::Instant::now()));
+        }
+    });
+    resize(hwnd);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -648,7 +863,9 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
                 resize(hwnd);
             }
             Some(Tile::Bluetooth) => {
-                crate::bt::refresh(hwnd, WM_QUICK_BT);
+                // Paired devices show at once; new ones as the scan finds them.
+                crate::bt::refresh();
+                crate::bt::scan();
                 with(|q| {
                     q.page = Page::Bluetooth;
                     q.hover = None;
@@ -702,9 +919,11 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             return;
         }
         Hit::Back => {
+            close_password();
             with(|q| {
                 q.page = Page::Main;
                 q.hover = None;
+                q.message = None;
             });
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_WIFI);
@@ -721,10 +940,15 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
                 with(|q| q.radios.bluetooth = Some(!on));
                 radios::set(Which::Bluetooth, !on);
             }
+            resize(hwnd);
         }
-        Hit::Disconnect => {
-            crate::wifi::disconnect();
-            with(|q| q.message = Some("Disconnected".into()));
+        Hit::Refresh => {
+            if with(|q| q.page) == Some(Page::WiFi) {
+                crate::wifi::scan();
+                with(|q| q.message = Some("Scanning\u{2026}".into()));
+            } else {
+                crate::bt::scan();
+            }
         }
         Hit::Link => {
             let page = with(|q| q.page).unwrap_or(Page::Main);
@@ -732,32 +956,67 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             util::shell_open(if page == Page::WiFi { "ms-settings:network-wifi" } else { "ms-settings:bluetooth" });
             return;
         }
-        Hit::Row(i) if with(|q| q.page) == Some(Page::WiFi) => {
-            let Some(net) = with(|q| q.networks.get(i).cloned()).flatten() else { return };
-            if net.connected {
-                return;
-            }
-            match &net.profile {
-                Some(p) => {
-                    let msg = if crate::wifi::connect(p) {
-                        format!("Connecting to {}\u{2026}", net.ssid)
+        Hit::Join => join(hwnd),
+        Hit::Row(i) if matches!(with(|q| q.page), Some(Page::WiFi) | Some(Page::Bluetooth)) => {
+            let Some((rect_item, nets)) = with(|q| (geo(hwnd, q).rows.get(i).map(|r| r.1.clone()), q.networks.clone())) else { return };
+            match rect_item {
+                // Wi-Fi: click to connect, click the connected one to disconnect.
+                Some(Item::Net(n)) => {
+                    let Some(net) = nets.get(n).cloned() else { return };
+                    close_password();
+                    if net.connected {
+                        crate::wifi::disconnect();
+                        with(|q| q.message = Some(format!("Disconnected from {}", net.ssid)));
+                    } else if let Some(p) = &net.profile {
+                        let msg = if crate::wifi::connect(p) {
+                            format!("Connecting to {}\u{2026}", net.ssid)
+                        } else {
+                            format!("Couldn't connect to {}", net.ssid)
+                        };
+                        with(|q| q.message = Some(msg));
+                    } else if !net.secured {
+                        let msg = match crate::wifi::join(&net, None) {
+                            Ok(()) => format!("Connecting to {}\u{2026}", net.ssid),
+                            Err(e) => e,
+                        };
+                        with(|q| q.message = Some(msg));
+                    } else if net.joinable() {
+                        // Asks for the password right under it.
+                        with(|q| {
+                            q.joining = Some(net.ssid.clone());
+                            q.message = None;
+                        });
+                        resize(hwnd);
+                        open_password(hwnd);
                     } else {
-                        format!("Couldn't connect to {}", net.ssid)
-                    };
-                    with(|q| q.message = Some(msg));
+                        // Work networks (802.1X) need Windows' own sign-in.
+                        hide();
+                        util::shell_open("ms-settings:network-wifi");
+                        return;
+                    }
+                    resize(hwnd);
                 }
-                // A new network needs its password: Windows' page asks.
-                None => {
-                    hide();
-                    util::shell_open("ms-settings:network-wifi");
-                    return;
+                // Bluetooth: click a paired headset or speaker to connect or
+                // disconnect it; a new device to pair it.
+                Some(Item::Paired(n)) => {
+                    let st = crate::bt::state();
+                    let Some(d) = st.paired.and_then(|p| p.get(n).cloned()) else { return };
+                    if d.audio {
+                        crate::bt::toggle(d);
+                    } else {
+                        // Mice, keyboards and the like connect by themselves.
+                        hide();
+                        util::shell_open("ms-settings:bluetooth");
+                        return;
+                    }
                 }
+                Some(Item::New(n)) => {
+                    if let Some(d) = crate::bt::state().new.get(n).cloned() {
+                        crate::bt::pair(d);
+                    }
+                }
+                _ => {}
             }
-        }
-        Hit::Row(_) if with(|q| q.page) == Some(Page::Bluetooth) => {
-            hide();
-            util::shell_open("ms-settings:bluetooth");
-            return;
         }
         Hit::Row(i) => {
             hide();
@@ -885,6 +1144,22 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
+        WM_QUICK_JOIN => {
+            if wp.0 == 1 {
+                join(hwnd);
+            } else {
+                close_password();
+                resize(hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = HDC(wp.0 as *mut _);
+            SetTextColor(dc, TEXT);
+            SetBkColor(dc, ROW_SEL);
+            LRESULT(with(|q| q.edit_brush).unwrap_or_default().0 as isize)
+        }
         WM_QUICK_BT => {
             resize(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -892,14 +1167,35 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_TIMER => {
             if with(|q| q.page) == Some(Page::WiFi) && visible() {
-                crate::wifi::scan();
+                // Re-read what the last scan found (cheap); scans happen on
+                // opening the page and on Refresh.
                 let nets = sorted_networks();
                 let n = with(|q| {
-                    let before = q.networks.len().min(MAX_ROWS);
+                    let before = items(q).len();
+                    // A note that's done its job goes.
+                    let done = match q.message.as_deref() {
+                        Some(m) if m.starts_with("Scanning") => true,
+                        Some(m) if m.starts_with("Connecting to ") => nets.iter().any(|n| n.connected && m.contains(n.ssid.as_str())),
+                        _ => false,
+                    };
+                    if done {
+                        q.message = None;
+                    }
+                    // Just joined: connected means the password was right;
+                    // still not after 12 s means it likely wasn't.
+                    if let Some((ssid, at)) = q.joined.clone() {
+                        if nets.iter().any(|n| n.connected && n.ssid == ssid) {
+                            q.joined = None;
+                        } else if at.elapsed().as_secs() >= 12 {
+                            crate::wifi::forget(&ssid);
+                            q.joined = None;
+                            q.message = Some(format!("Couldn't join {ssid}. Check the password"));
+                        }
+                    }
                     q.networks = nets;
                     before
                 });
-                if n != with(|q| q.networks.len().min(MAX_ROWS)) {
+                if n != with(|q| items(q).len()) {
                     resize(hwnd);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1115,69 +1411,98 @@ unsafe fn paint(hwnd: HWND) {
                     let on = tile_on(q, if q.page == Page::WiFi { Tile::WiFi } else { Tile::Bluetooth });
                     switch(mem, sw, on, hot(Hit::Switch), s);
                 }
-                let two_lines = |r: RECT, top: &str, sub: &str, color: COLORREF| {
+                if let Some(rf) = g.refresh {
+                    if hot(Hit::Refresh) {
+                        round_fill(mem, rf, px(8.0), HOT);
+                    }
+                    let busy = q.page == Page::Bluetooth && crate::bt::state().scanning;
+                    text_at(mem, glyphs::ARROWS_CLOCKWISE, rf, f.icon, if busy { ACCENT } else { TEXT }, DT_CENTER);
+                }
+                let two_lines = |r: RECT, top: &str, sub: &str, color: COLORREF, right: i32| {
                     let mid = (r.top + r.bottom) / 2;
-                    let tr = RECT { left: r.left + px(48.0), right: r.right - px(100.0), ..r };
+                    let tr = RECT { left: r.left + px(48.0), right: r.right - px(right as f32), ..r };
                     text_at(mem, top, RECT { top: mid - px(17.0), bottom: mid + px(1.0), ..tr }, f.body, color, DT_LEFT);
                     text_at(mem, sub, RECT { top: mid, bottom: mid + px(16.0), ..tr }, f.small, DIM, DT_LEFT);
                 };
-                let icon_box = |r: &RECT| (r.left as f32 + 26.0 * s, (r.top + r.bottom) as f32 / 2.0);
-                match q.page {
-                    Page::WiFi => {
-                        if g.rows.is_empty() {
-                            let r = RECT { top: pad + px(HEADER_H + 8.0), bottom: pad + px(HEADER_H + 8.0 + PAGE_ROW), ..g.back };
-                            let msg = if tile_on(q, Tile::WiFi) { "Looking for networks\u{2026}" } else { "Wi-Fi is off" };
-                            text_at(mem, msg, RECT { left: pad, right: g.w - pad, ..r }, f.body, DIM, DT_LEFT);
+                // What a click would do, on the right of the row under the pointer.
+                let action = |r: RECT, label: &str| {
+                    text_at(mem, label, RECT { left: r.right - px(110.0), right: r.right - px(12.0), ..r }, f.small, ACCENT, DT_RIGHT);
+                };
+                let icon_at = |r: &RECT| (r.left as f32 + 26.0 * s, (r.top + r.bottom) as f32 / 2.0);
+                let bt = crate::bt::state();
+                for (i, (r, it)) in g.rows.iter().enumerate() {
+                    let r = *r;
+                    let hover = hot(Hit::Row(i));
+                    match it {
+                        Item::Header(t) => {
+                            text_at(mem, t, RECT { left: r.left + px(12.0), top: r.top + px(6.0), ..r }, f.small, DIM, DT_LEFT);
                         }
-                        for (i, (r, n)) in g.rows.iter().zip(&q.networks).enumerate() {
-                            if hot(Hit::Row(i)) && !n.connected {
-                                round_fill(mem, *r, px(8.0), HOT);
+                        Item::Note(t) => {
+                            text_at(mem, t, RECT { left: r.left + px(12.0), ..r }, f.body, DIM, DT_LEFT);
+                        }
+                        Item::Net(n) => {
+                            let Some(net) = q.networks.get(*n) else { continue };
+                            let joining = q.joining.as_deref() == Some(net.ssid.as_str());
+                            if hover || joining {
+                                round_fill(mem, r, px(8.0), HOT);
                             }
-                            let (cx, cy) = icon_box(r);
-                            let level = crate::icons::wifi_level(n.signal);
-                            crate::sysicons::wifi(mem, cx, cy, 20.0 * s, Some(level), if n.connected { ACCENT } else { TEXT }, LINE);
-                            let sub = match (n.connected, n.secured) {
-                                (true, _) => q.message.clone().filter(|m| m == "Disconnected").unwrap_or_else(|| "Connected".into()),
-                                (false, true) if n.profile.is_some() => "Secured \u{00B7} saved".into(),
+                            let (cx, cy) = icon_at(&r);
+                            let level = crate::icons::wifi_level(net.signal);
+                            crate::sysicons::wifi(mem, cx, cy, 20.0 * s, Some(level), if net.connected { ACCENT } else { TEXT }, LINE);
+                            let sub = match (net.connected, net.secured) {
+                                (true, _) => "Connected".to_string(),
+                                (false, true) if net.profile.is_some() => "Secured \u{00B7} saved".into(),
                                 (false, true) => "Secured".into(),
                                 (false, false) => "Open".into(),
                             };
-                            two_lines(*r, &n.ssid, &sub, if n.connected { ACCENT } else { TEXT });
-                        }
-                        if let Some(d) = g.disconnect {
-                            round_fill(mem, d, px(8.0), if hot(Hit::Disconnect) { HOT } else { ROW_SEL });
-                            text_at(mem, "Disconnect", d, f.small, TEXT, DT_CENTER);
-                        }
-                    }
-                    Page::Bluetooth => {
-                        let devices = crate::bt::devices();
-                        if g.rows.is_empty() {
-                            let r = RECT { top: pad + px(HEADER_H + 8.0), bottom: pad + px(HEADER_H + 8.0 + PAGE_ROW), ..g.back };
-                            let msg = match (&devices, tile_on(q, Tile::Bluetooth)) {
-                                (_, false) => "Bluetooth is off",
-                                (None, _) => "Looking for devices\u{2026}",
-                                (Some(_), _) => "No paired devices",
-                            };
-                            text_at(mem, msg, RECT { left: pad, right: g.w - pad, ..r }, f.body, DIM, DT_LEFT);
-                        }
-                        for (i, (r, d)) in g.rows.iter().zip(devices.unwrap_or_default()).enumerate() {
-                            if hot(Hit::Row(i)) {
-                                round_fill(mem, *r, px(8.0), HOT);
+                            two_lines(r, &net.ssid, &sub, if net.connected { ACCENT } else { TEXT }, if hover { 110 } else { 12 });
+                            if hover {
+                                action(r, if net.connected { "Disconnect" } else { "Connect" });
                             }
-                            let icon_r = RECT { left: r.left + px(10.0), right: r.left + px(42.0), ..*r };
+                        }
+                        Item::Password => {
+                            let field = RECT { left: r.left + px(40.0), top: r.top + px(6.0), right: g.join.map(|j| j.left).unwrap_or(r.right) - px(6.0), bottom: r.bottom - px(6.0) };
+                            round_fill(mem, field, px(8.0), ROW_SEL);
+                            crate::gfx::round_outline(mem, field, px(8.0), ACCENT, (1.0 * s).max(1.0));
+                            if let Some(j) = g.join {
+                                round_fill(mem, j, px(8.0), if hot(Hit::Join) { HOT_ON } else { ACCENT });
+                                text_at(mem, "Join", j, f.body, BG, DT_CENTER);
+                            }
+                            text_at(mem, glyphs::LOCK, RECT { left: r.left + px(6.0), right: r.left + px(40.0), ..r }, f.caret, DIM, DT_CENTER);
+                        }
+                        Item::Paired(n) | Item::New(n) => {
+                            let paired = matches!(it, Item::Paired(_));
+                            let list = if paired { bt.paired.clone().unwrap_or_default() } else { bt.new.clone() };
+                            let Some(d) = list.get(*n) else { continue };
+                            if hover {
+                                round_fill(mem, r, px(8.0), HOT);
+                            }
+                            let icon_r = RECT { left: r.left + px(10.0), right: r.left + px(42.0), ..r };
                             text_at(mem, glyphs::BLUETOOTH, icon_r, f.icon, if d.connected { ACCENT } else { TEXT }, DT_CENTER);
-                            two_lines(*r, &d.name, if d.connected { "Connected" } else { "Paired" }, if d.connected { ACCENT } else { TEXT });
-                        }
-                    }
-                    _ => {
-                        for (i, r) in g.rows.iter().enumerate() {
-                            if hot(Hit::Row(i)) {
-                                round_fill(mem, *r, px(8.0), HOT);
+                            let sub = match (paired, d.connected) {
+                                (false, _) => "Not paired",
+                                (true, true) => "Connected",
+                                (true, false) => "Paired",
+                            };
+                            two_lines(r, &d.name, sub, if d.connected { ACCENT } else { TEXT }, if hover { 110 } else { 12 });
+                            if hover {
+                                let label = match (paired, d.audio, d.connected) {
+                                    (false, _, _) => "Pair",
+                                    (true, true, true) => "Disconnect",
+                                    (true, true, false) => "Connect",
+                                    _ => "Settings",
+                                };
+                                action(r, label);
                             }
-                            let (glyph, label) = ACCESS_ROWS[i];
-                            text_at(mem, glyph, RECT { left: r.left + px(6.0), right: r.left + px(40.0), ..*r }, f.icon, ACCENT, DT_CENTER);
-                            text_at(mem, label, RECT { left: r.left + px(48.0), right: r.right - px(36.0), ..*r }, f.body, TEXT, DT_LEFT);
-                            text_at(mem, glyphs::CARET_RIGHT, RECT { left: r.right - px(32.0), ..*r }, f.caret, DIM, DT_CENTER);
+                        }
+                        Item::Access(n) => {
+                            if hover {
+                                round_fill(mem, r, px(8.0), HOT);
+                            }
+                            let (glyph, label) = ACCESS_ROWS[*n];
+                            text_at(mem, glyph, RECT { left: r.left + px(6.0), right: r.left + px(40.0), ..r }, f.icon, ACCENT, DT_CENTER);
+                            text_at(mem, label, RECT { left: r.left + px(48.0), right: r.right - px(36.0), ..r }, f.body, TEXT, DT_LEFT);
+                            text_at(mem, glyphs::CARET_RIGHT, RECT { left: r.right - px(32.0), ..r }, f.caret, DIM, DT_CENTER);
                         }
                     }
                 }
@@ -1185,10 +1510,12 @@ unsafe fn paint(hwnd: HWND) {
                     if hot(Hit::Link) {
                         round_fill(mem, l, px(8.0), HOT);
                     }
-                    let label = match (&q.message, q.page) {
-                        (Some(m), Page::WiFi) if m != "Disconnected" => m.clone(),
-                        (_, Page::WiFi) => "More Wi-Fi settings".into(),
-                        _ => "More Bluetooth settings".into(),
+                    // A note on what's happening replaces the link meanwhile.
+                    let note = if q.page == Page::WiFi { q.message.clone() } else { bt.note.clone() };
+                    let label = match (note, q.page) {
+                        (Some(m), _) => m,
+                        (None, Page::WiFi) => "More Wi-Fi settings".into(),
+                        (None, _) => "More Bluetooth settings".into(),
                     };
                     text_at(mem, &label, RECT { left: l.left + px(12.0), right: l.right - px(36.0), ..l }, f.body, ACCENT, DT_LEFT);
                     text_at(mem, glyphs::CARET_RIGHT, RECT { left: l.right - px(32.0), ..l }, f.caret, ACCENT, DT_CENTER);
@@ -1205,7 +1532,7 @@ unsafe fn paint(hwnd: HWND) {
             }
             let icon = RECT { left: r.left + px(4.0), right: r.left + px(34.0), ..r };
             let (bx, by) = ((icon.left + icon.right) as f32 / 2.0, (icon.top + icon.bottom) as f32 / 2.0);
-            crate::sysicons::battery(mem, bx, by, 20.0 * s, pct, plugged, TEXT, DIM);
+            crate::sysicons::battery(mem, bx, by, 20.0 * s, pct, plugged, q.status.saver, TEXT);
             text_at(mem, &format!("{pct}%"), RECT { left: icon.right + px(4.0), ..r }, f.body, TEXT, DT_LEFT);
         }
         if hot(Hit::Gear) {

@@ -18,6 +18,81 @@ pub struct Network {
     pub connected: bool,
     /// The saved profile to connect with, if this PC has been on it before.
     pub profile: Option<String>,
+    /// How it's secured (DOT11_AUTH_ALGORITHM and DOT11_CIPHER_ALGORITHM).
+    pub auth: i32,
+    pub cipher: i32,
+}
+
+impl Network {
+    /// Whether Glint can join it with just a password (home networks), as
+    /// opposed to a work sign-in (802.1X) that needs Windows' own page.
+    pub fn joinable(&self) -> bool {
+        profile_security(self).is_some()
+    }
+}
+
+/// The profile's authentication and encryption names for a network.
+fn profile_security(n: &Network) -> Option<(&'static str, &'static str)> {
+    let enc = match n.cipher {
+        0 => "none",
+        2 => "TKIP",
+        _ => "AES",
+    };
+    match n.auth {
+        1 if !n.secured => Some(("open", "none")),
+        4 => Some(("WPAPSK", enc)),
+        7 => Some(("WPA2PSK", enc)),
+        // WPA3-Personal (SAE), including WPA2/WPA3 mixed networks.
+        9 | 10 => Some(("WPA3SAE", "AES")),
+        _ => None,
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// Joins a network Windows hasn't saved: writes a profile for it (with the
+/// password, for secured ones) and connects. The profile stays, so next
+/// time it's a saved network.
+pub fn join(n: &Network, password: Option<&str>) -> Result<(), String> {
+    let (auth, enc) = profile_security(n).ok_or_else(|| "This network needs a work sign-in".to_string())?;
+    let w = open().ok_or_else(|| "No Wi-Fi adapter".to_string())?;
+    let hex: String = n.ssid.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
+    let key = match (auth, password) {
+        ("open", _) => String::new(),
+        (_, Some(p)) if !p.is_empty() => format!(
+            "<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>",
+            xml_escape(p)
+        ),
+        _ => return Err("Enter the password".into()),
+    };
+    let name = xml_escape(&n.ssid);
+    let xml = format!(
+        "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name><SSIDConfig><SSID><hex>{hex}</hex><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>{auth}</authentication><encryption>{enc}</encryption><useOneX>false</useOneX></authEncryption>{key}</security></MSM></WLANProfile>"
+    );
+    let xml_w: Vec<u16> = xml.encode_utf16().chain(Some(0)).collect();
+    let mut reason = 0u32;
+    let r = unsafe { WlanSetProfile(w.handle, &w.iface, 0, PCWSTR(xml_w.as_ptr()), None, true, None, &mut reason) };
+    if r != 0 {
+        crate::util::log(&format!("wifi: couldn't save a profile for {} (error {r}, reason {reason})", n.ssid));
+        return Err("Couldn't save the network".into());
+    }
+    if connect(&n.ssid) {
+        Ok(())
+    } else {
+        Err("Couldn't connect".into())
+    }
+}
+
+/// Forgets the saved profile (after a wrong password, so it can be retried).
+pub fn forget(profile: &str) {
+    if let Some(w) = open() {
+        let name: Vec<u16> = profile.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            WlanDeleteProfile(w.handle, &w.iface, PCWSTR(name.as_ptr()), None);
+        }
+    }
 }
 
 struct Wlan {
@@ -120,6 +195,8 @@ pub fn networks() -> Vec<Network> {
                 secured: n.bSecurityEnabled.as_bool(),
                 connected: n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0,
                 profile: (!profile_name.is_empty()).then_some(profile_name),
+                auth: n.dot11DefaultAuthAlgorithm.0,
+                cipher: n.dot11DefaultCipherAlgorithm.0,
             };
             match out.iter_mut().find(|o| o.ssid == ssid) {
                 Some(o) => {

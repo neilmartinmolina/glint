@@ -10,12 +10,17 @@
   line).
 - Wi-Fi, volume and battery in the dock (and in quick settings) are drawn as smooth shapes
   instead of font icons, and show the live state: Wi-Fi signal bars, one speaker wave per 25% of
-  volume (a cross when muted), the battery's charge (red when low), and a plug while it's
-  plugged in. Each icon is centred in its spot and has its own label: the network and signal,
+  volume (a cross when muted), and the battery's charge: green with a lightning bolt while
+  plugged in, amber with energy saver on, red when low. Each icon is centred in its spot and has its own label: the network and signal,
   the volume, or the battery.
-- Quick settings' `>` on Wi-Fi and Bluetooth open pages inside the panel: nearby networks
-  (connect to a saved one, disconnect, an on/off switch, more settings) and paired Bluetooth
-  devices (connected first). The Wi-Fi tile shows the live signal.
+- Quick settings' `>` on Wi-Fi and Bluetooth open pages inside the panel, each with an on/off
+  switch and a refresh button. Wi-Fi: click a network to connect, click the connected one to
+  disconnect; a new secured network asks for its password right in its row (Glint saves a
+  profile and connects; if it doesn't connect, the profile is forgotten so it can be retried).
+  Bluetooth: paired devices on top, new devices found nearby below; click a paired headset or
+  speaker to connect or disconnect it (through the Bluetooth audio driver, as Windows'
+  Settings does), or a new device to pair it. The Wi-Fi tile shows the live signal. Quick
+  settings opens centred over the Wi-Fi, sound and battery icons.
 - The brightness slider sets the brightness (WMI wanted its timeout as a signed number; DDC/CI is
   tried too when WMI refuses).
 - The clock is easier to read: a bigger, bolder time and a brighter date.

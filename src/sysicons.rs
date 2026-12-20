@@ -75,9 +75,17 @@ pub unsafe fn speaker(dc: HDC, cx: f32, cy: f32, s: f32, volume: Option<f32>, mu
     }
 }
 
-/// Battery: the outline, the charge filling it, and a plug over it while
-/// it's plugged in. Red when low and not plugged in.
-pub unsafe fn battery(dc: HDC, cx: f32, cy: f32, s: f32, percent: u8, plugged: bool, on: COLORREF, off: COLORREF) {
+/// Charging: Windows 11's green.
+pub const CHARGING: COLORREF = COLORREF(95 | (203 << 8) | (108 << 16));
+/// Energy saver on: Glint's amber.
+pub const SAVER: COLORREF = COLORREF(59 | (169 << 8) | (242 << 16));
+const BOLT: COLORREF = COLORREF(255 | (255 << 8) | (255 << 16));
+const BOLT_EDGE: COLORREF = COLORREF(24 | (23 << 8) | (26 << 16));
+
+/// Battery: the outline and the charge filling it. The charge is green
+/// with a white lightning bolt while charging, amber while energy saver is
+/// on, red when low on battery, and plain (`on`) otherwise.
+pub unsafe fn battery(dc: HDC, cx: f32, cy: f32, s: f32, percent: u8, plugged: bool, saver: bool, on: COLORREF) {
     let (bw, bh) = (1.04 * s, 0.56 * s);
     let x = cx - 0.56 * s;
     let y = cy - bh / 2.0;
@@ -92,25 +100,24 @@ pub unsafe fn battery(dc: HDC, cx: f32, cy: f32, s: f32, percent: u8, plugged: b
     let inset = 0.12 * s;
     let (iw, ih) = (bw - 2.0 * inset, bh - 2.0 * inset);
     let fill_w = if percent == 0 { 0.0 } else { (iw * percent.min(100) as f32 / 100.0).max(0.08 * s) };
-    let fill = if low {
+    let fill = if saver {
+        SAVER
+    } else if low {
         LOW
     } else if plugged {
-        // Dimmed so the plug stands out on top.
-        off
+        CHARGING
     } else {
         on
     };
     gfx::round_rect_f(dc, x + inset, y + inset, fill_w, ih, 0.05 * s, fill);
     if plugged {
-        // A plug, prongs to the right, its cord to the left.
-        let pcx = x + bw / 2.0;
-        let (pw, ph) = (0.2 * s, 0.24 * s);
-        let px = pcx - pw / 2.0;
-        gfx::round_rect_f(dc, px, cy - ph / 2.0, pw, ph, 0.05 * s, on);
-        let prong = 0.055 * s;
-        for dy in [-0.065 * s, 0.065 * s] {
-            gfx::lines_f(dc, &[(px + pw, cy + dy), (px + pw + 0.1 * s, cy + dy)], prong, on);
-        }
-        gfx::lines_f(dc, &[(px, cy), (px - 0.13 * s, cy)], 0.065 * s, on);
+        // A lightning bolt across the middle, outlined so it reads on the charge.
+        let bx = x + bw / 2.0;
+        let pts = [(0.06, -0.31), (-0.13, 0.04), (-0.01, 0.04), (-0.06, 0.31), (0.13, -0.04), (0.01, -0.04)];
+        let bolt: Vec<(f32, f32)> = pts.iter().map(|(px, py)| (bx + px * s, cy + py * s)).collect();
+        let mut ring = bolt.clone();
+        ring.push(bolt[0]);
+        gfx::lines_f(dc, &ring, 0.09 * s, BOLT_EDGE);
+        gfx::polygon(dc, &bolt, BOLT);
     }
 }
