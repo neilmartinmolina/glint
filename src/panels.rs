@@ -37,6 +37,7 @@ const WHATS_NEW: &[&str] = &[
     "A bigger, roomier dock with magnify on hover and smooth resizing. Make it yours in Settings › Dock look.",
     "Rearranging dock icons is instant: the new order shows the moment you let go.",
     "New icons throughout (Phosphor), and Glint does next to nothing while nothing changes.",
+    "Scroll over an open app to change just its volume, right-click it for its recent files, and pick your speakers in quick settings. Settings has a search box.",
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
@@ -99,6 +100,7 @@ enum Action {
     OpenPane,
     Arrange,
     ResetDock,
+    ShowHidden,
     WhatsNew,
     Tour,
     SettingsFile,
@@ -192,6 +194,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 Control::Toggle(c.dock_autohide),
             ),
             row("dock_media", "Show what's playing", "Cover, song and controls on the right of the dock", Control::Toggle(c.dock_media)),
+            row("media_tint", "Colour from the album", "Tints the music part of the dock with the cover's colour", Control::Toggle(c.media_tint)),
             row("status_pill", "Wi-Fi, sound and battery next to ^", "Click them for quick settings; off puts them inside ^", Control::Toggle(c.status_pill)),
             row("previews", "Window previews", "Hover an open app to see its windows; click one to switch, \u{00D7} to close", Control::Toggle(c.previews)),
             button(
@@ -200,6 +203,16 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 "Reset to Dungaw and Pane",
                 Action::ResetDock,
             ),
+            if c.dock_hidden.is_empty() {
+                row("", "Hidden apps", "Right-click an open app and choose \u{201C}Don't show in dock\u{201D} to keep it out", Control::Info)
+            } else {
+                button(
+                    "Hidden apps",
+                    &format!("Not shown in the dock: {}", c.dock_hidden.join(", ")),
+                    "Show them again",
+                    Action::ShowHidden,
+                )
+            },
         ],
         2 => vec![
             row(
@@ -285,6 +298,12 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 "Switch dock and taskbar",
                 "Between Glint's dock and the Windows taskbar",
                 Control::Hotkey(hotkey_text(&c.hotkey_taskbar)),
+            ),
+            row(
+                "",
+                "Emergency: Ctrl+Alt+Shift+R",
+                "Gives Windows its taskbar back and closes Glint, even if Glint stops responding",
+                Control::Info,
             ),
         ],
         9 => {
@@ -457,10 +476,18 @@ struct Panel {
     hover_row: Option<usize>,
     /// A toggle sliding: its row and when it started.
     toggle_anim: Option<(usize, std::time::Instant)>,
+    /// The "Find a setting" box, where it is, and the font it was given.
+    search: Option<(HWND, RECT, isize)>,
+    /// What's typed in it: rows from every section that match.
+    query: String,
 }
 
 /// Posted by the text box: wparam 1 = save, 0 = cancel.
 const WM_EDIT_DONE: u32 = WM_APP + 30;
+/// Paint found the search box missing or out of place.
+const WM_PLACE_SEARCH: u32 = WM_APP + 31;
+/// The search box's id (WM_COMMAND tells it apart from row text boxes).
+const SEARCH_ID: usize = 77;
 
 thread_local! {
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
@@ -593,6 +620,8 @@ fn create(mode: Mode) -> Option<HWND> {
                 scroll_to: 0.0,
                 hover_row: None,
                 toggle_anim: None,
+                search: None,
+                query: String::new(),
             })
         });
         // Size the client area for this screen's scale, centered.
@@ -679,8 +708,8 @@ fn scroll_by(hwnd: HWND, delta: f32) {
 fn anim_tick(hwnd: HWND) {
     let busy = with(|p| {
         let d = p.scroll_to - p.scroll;
-        p.scroll = if d.abs() < 0.6 { p.scroll_to } else { p.scroll + d * 0.28 };
-        if p.toggle_anim.is_some_and(|(_, t)| t.elapsed().as_secs_f32() * 1000.0 >= TOGGLE_MS) {
+        p.scroll = if d.abs() < 0.6 || util::reduced_motion() { p.scroll_to } else { p.scroll + d * 0.28 };
+        if p.toggle_anim.is_some_and(|(_, t)| t.elapsed().as_secs_f32() * 1000.0 >= TOGGLE_MS || util::reduced_motion()) {
             p.toggle_anim = None;
         }
         p.scroll != p.scroll_to || p.toggle_anim.is_some()
@@ -697,9 +726,109 @@ fn anim_tick(hwnd: HWND) {
 /// The current rows (settings section or the tour's setup page).
 fn current_rows(p: &Panel, c: &Config) -> Vec<Row> {
     match p.mode {
+        Mode::Settings if !p.query.trim().is_empty() => search_rows(&p.query, c),
         Mode::Settings => settings_rows(p.section, c),
         Mode::Welcome => welcome_page(p.page, c).2,
         Mode::WhatsNew => Vec::new(),
+    }
+}
+
+/// Every setting that matches `q`, each saying which section it's in.
+fn search_rows(q: &str, c: &Config) -> Vec<Row> {
+    let mut out = Vec::new();
+    for (s, name) in SECTIONS.iter().enumerate() {
+        for mut r in settings_rows(s, c) {
+            let hay = format!("{} {} {name}", r.label, r.desc);
+            if crate::text::matches_all(&hay, q) {
+                r.desc = if r.desc.is_empty() { (*name).to_string() } else { format!("{name} \u{00B7} {}", r.desc) };
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// Where the search box sits in the sidebar.
+fn search_rect(l: &Layout) -> RECT {
+    let px = |v: f32| (v * l.scale).round() as i32;
+    RECT { left: px(16.0), top: px(78.0), right: px(SIDEBAR_W - 16.0), bottom: px(112.0) }
+}
+
+/// Makes or moves the search box (after paint asks: WM_PLACE_SEARCH).
+fn place_search(hwnd: HWND) {
+    let l = layout(hwnd, Mode::Settings);
+    let r = search_rect(&l);
+    let px = |v: f32| (v * l.scale).round() as i32;
+    let Some(font) = with(|p| p.fonts.as_ref().map(|f| f.1.body)).flatten() else { return };
+    let line_h = px(20.0);
+    let (x, y, w, h) = (r.left + px(34.0), (r.top + r.bottom) / 2 - line_h / 2, r.right - r.left - px(44.0), line_h);
+    unsafe {
+        let existing = with(|p| p.search.map(|s| s.0)).flatten();
+        let edit = match existing {
+            Some(e) => {
+                let _ = SetWindowPos(e, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                e
+            }
+            None => {
+                let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok().map(Into::into);
+                let Ok(e) = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                    x,
+                    y,
+                    w,
+                    h,
+                    Some(hwnd),
+                    Some(HMENU(SEARCH_ID as *mut _)),
+                    hinst,
+                    None,
+                ) else {
+                    return;
+                };
+                let _ = windows::Win32::UI::Shell::SetWindowSubclass(e, Some(search_proc), 2, 0);
+                // EM_SETCUEBANNER: the grey hint while empty.
+                let cue = util::wide("Find a setting");
+                SendMessageW(e, 0x1501, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
+                e
+            }
+        };
+        SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        with(|p| p.search = Some((edit, r, font.0 as isize)));
+    }
+}
+
+/// Esc empties the search; Enter does nothing (no beep).
+unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    match msg {
+        WM_KEYDOWN if wp.0 == 0x1B => {
+            let _ = SetWindowTextW(hwnd, w!(""));
+            LRESULT(0)
+        }
+        WM_CHAR if wp.0 == 0x0D || wp.0 == 0x1B => LRESULT(0),
+        _ => windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wp, lp),
+    }
+}
+
+/// The search box's text changed: show what matches.
+fn search_changed(hwnd: HWND) {
+    let Some(Some(edit)) = with(|p| p.search.map(|s| s.0)) else { return };
+    let q = unsafe {
+        let mut buf = vec![0u16; 256];
+        let n = GetWindowTextW(edit, &mut buf) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    };
+    end_edit(hwnd, true);
+    with(|p| {
+        p.query = q;
+        p.scroll = 0.0;
+        p.scroll_to = 0.0;
+        p.hover_row = None;
+        p.toggle_anim = None;
+    });
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -713,7 +842,7 @@ fn row_rect(l: &Layout, i: usize) -> RECT {
 /// The sidebar's section items.
 fn section_rect(l: &Layout, i: usize) -> RECT {
     let px = |v: f32| (v * l.scale).round() as i32;
-    let top = px(100.0) + i as i32 * px(40.0);
+    let top = px(124.0) + i as i32 * px(40.0);
     RECT { left: px(12.0), top, right: px(SIDEBAR_W - 12.0), bottom: top + px(36.0) }
 }
 
@@ -864,6 +993,7 @@ fn do_action(a: Action) {
         Action::OpenPane => crate::run(Act::OpenPane),
         Action::Arrange => crate::run(Act::Arrange),
         Action::ResetDock => save("pinned", "dungaw | pane"),
+        Action::ShowHidden => save("dock_hidden", ""),
         Action::WhatsNew => open(Mode::WhatsNew),
         Action::Tour => open(Mode::Welcome),
         Action::SettingsFile => {
@@ -912,6 +1042,14 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
     match hit {
         Hit::Section(i) => {
             end_edit(hwnd, true);
+            // Picking a section leaves the search.
+            if let Some(Some(e)) = with(|p| p.search.map(|s| s.0)) {
+                if with(|p| !p.query.is_empty()).unwrap_or(false) {
+                    unsafe {
+                        let _ = SetWindowTextW(e, w!(""));
+                    }
+                }
+            }
             with(|p| {
                 p.section = i;
                 p.capture = None;
@@ -1284,8 +1422,12 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let mm = &mut *(lp.0 as *mut MINMAXINFO);
             let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             // Tall enough for every section in the sidebar (plus the title bar).
-            let sidebar = 100.0 + SECTIONS.len() as f32 * 40.0 + 20.0 + 40.0;
+            let sidebar = 124.0 + SECTIONS.len() as f32 * 40.0 + 20.0 + 40.0;
             mm.ptMinTrackSize = POINT { x: (780.0 * s) as i32, y: (sidebar * s) as i32 };
+            LRESULT(0)
+        }
+        WM_PLACE_SEARCH => {
+            place_search(hwnd);
             LRESULT(0)
         }
         WM_EDIT_DONE => {
@@ -1293,6 +1435,17 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_COMMAND => {
+            if (wp.0 & 0xFFFF) == SEARCH_ID {
+                match (wp.0 >> 16) as u32 {
+                    EN_CHANGE => search_changed(hwnd),
+                    // Its frame lights up while typing.
+                    EN_SETFOCUS | EN_KILLFOCUS => {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
             // The text box lost focus: keep what was typed.
             if (wp.0 >> 16) as u32 == EN_KILLFOCUS {
                 end_edit(hwnd, true);
@@ -1669,9 +1822,20 @@ unsafe fn paint(hwnd: HWND) {
         let sidebar_r = px(SIDEBAR_W);
         fill(mem, RECT { left: sidebar_r, top: 0, right: l.w, bottom: l2.view_top }, BG);
         let head = RECT { left: l.content_left, top: px(30.0), right: l.content_right, bottom: px(68.0) };
-        text(mem, SECTIONS[section], head, title_f, TEXT, DT_SINGLELINE | DT_VCENTER);
+        let query = with(|p| p.query.trim().to_string()).unwrap_or_default();
         let sub = RECT { top: px(68.0), bottom: px(92.0), ..head };
-        text(mem, SECTION_INFO.get(section).map(|i| i.1).unwrap_or(""), sub, body_f, DIM, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        if query.is_empty() {
+            text(mem, SECTIONS[section], head, title_f, TEXT, DT_SINGLELINE | DT_VCENTER);
+            text(mem, SECTION_INFO.get(section).map(|i| i.1).unwrap_or(""), sub, body_f, DIM, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        } else {
+            text(mem, "Search", head, title_f, TEXT, DT_SINGLELINE | DT_VCENTER);
+            let found = match rows.len() {
+                0 => format!("Nothing matches \u{201C}{query}\u{201D}"),
+                1 => format!("1 setting matches \u{201C}{query}\u{201D}"),
+                n => format!("{n} settings match \u{201C}{query}\u{201D}"),
+            };
+            text(mem, &found, sub, body_f, DIM, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
         let scrolled = with(|p| p.scroll).unwrap_or(0.0) > 0.5;
         if scrolled {
             fill(mem, RECT { left: sidebar_r + 1, top: l2.view_top - 1, right: l.w, bottom: l2.view_top }, CARD_EDGE);
@@ -1694,9 +1858,20 @@ unsafe fn paint(hwnd: HWND) {
         draw_glint(mem, px(36.0), px(46.0), l.scale * 0.8);
         text(mem, "Glint", RECT { left: px(60.0), top: px(28.0), right: sidebar_r - px(12.0), bottom: px(50.0) }, brand_f, TEXT, DT_SINGLELINE | DT_VCENTER);
         text(mem, &format!("Version {}", util::version()), RECT { left: px(60.0), top: px(48.0), right: sidebar_r - px(12.0), bottom: px(66.0) }, small_f, DIM, DT_SINGLELINE | DT_VCENTER);
+        // The search box: its frame here, the text box itself is a child window.
+        let sr = search_rect(&l);
+        let focused = with(|p| p.search.is_some_and(|s| unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == s.0)).unwrap_or(false);
+        round_fill(mem, sr, px(10.0), ROW_SEL);
+        crate::gfx::round_outline(mem, sr, px(10.0), if focused { ACCENT } else { CARD_EDGE }, (1.0 * l.scale).max(1.0));
+        text(mem, glyphs::MAGNIFYING_GLASS, RECT { left: sr.left + px(6.0), right: sr.left + px(32.0), ..sr }, icon_f, DIM, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        let placed = with(|p| p.search.map(|s| (s.1, s.2))).flatten();
+        if placed != Some((sr, body_f.0 as isize)) {
+            let _ = PostMessageW(Some(hwnd), WM_PLACE_SEARCH, WPARAM(0), LPARAM(0));
+        }
+        let searching = !query.is_empty();
         for (i, name) in SECTIONS.iter().enumerate() {
             let r = section_rect(&l, i);
-            let selected = i == section;
+            let selected = i == section && !searching;
             if selected {
                 round_fill(mem, r, px(16.0), ROW_SEL);
                 round_fill(mem, RECT { left: r.left, top: r.top + px(10.0), right: r.left + px(3.0), bottom: r.bottom - px(10.0) }, px(3.0), ACCENT);

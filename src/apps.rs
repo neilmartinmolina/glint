@@ -25,6 +25,10 @@ pub struct App {
     lower: String,
     /// `shell:AppsFolder\<id>`: opens desktop and Store apps alike.
     pub target: String,
+    /// The id after `shell:AppsFolder\`, lowercase.
+    pub id: String,
+    /// The program the entry starts, lowercase, when it's a desktop program.
+    pub exe: Option<String>,
 }
 
 struct Index {
@@ -34,6 +38,14 @@ struct Index {
 
 static INDEX: Mutex<Index> = Mutex::new(Index { apps: Vec::new(), built: None });
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// Called (on the indexing thread) when the list is first ready.
+static ON_FIRST: Mutex<Option<fn()>> = Mutex::new(None);
+
+pub fn on_first_ready(f: fn()) {
+    if let Ok(mut g) = ON_FIRST.lock() {
+        *g = Some(f);
+    }
+}
 
 /// Rebuilds the list on a background thread, unless it's fresh (5 minutes)
 /// or already being rebuilt.
@@ -62,9 +74,15 @@ pub fn refresh() {
         match result {
             Ok(apps) => {
                 util::log(&format!("indexed {} apps in {} ms", apps.len(), started.elapsed().as_millis()));
+                let first = !ready();
                 if let Ok(mut i) = INDEX.lock() {
                     i.apps = apps;
                     i.built = Some(Instant::now());
+                }
+                if first {
+                    if let Some(f) = ON_FIRST.lock().ok().and_then(|f| *f) {
+                        f();
+                    }
                 }
             }
             Err(e) => util::log(&format!("couldn't list apps: {e}")),
@@ -103,7 +121,8 @@ unsafe fn enumerate() -> Result<Vec<App>> {
             if apps.iter().any(|a| a.lower == lower) {
                 continue;
             }
-            apps.push(App { name, lower, target: format!(r"shell:AppsFolder\{id}") });
+            let exe = target_exe(item, &id);
+            apps.push(App { name, lower, target: format!(r"shell:AppsFolder\{id}"), id: id_lower, exe });
         }
         if fetched < batch.len() as u32 {
             break;
@@ -111,6 +130,80 @@ unsafe fn enumerate() -> Result<Vec<App>> {
     }
     apps.sort_by(|a, b| a.lower.cmp(&b.lower));
     Ok(apps)
+}
+
+/// The program behind an apps-folder entry: the shortcut's target, or the
+/// path in its id ("{known folder}\\Steam\\steam.exe").
+unsafe fn target_exe(item: &IShellItem, id: &str) -> Option<String> {
+    use windows::core::{Interface, GUID};
+    use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
+    use windows::Win32::UI::Shell::{IShellItem2, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    let from_link = item.cast::<IShellItem2>().ok().and_then(|i2| {
+        let p = i2.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    });
+    let path = from_link.filter(|s| !s.is_empty()).or_else(|| {
+        if id.len() > 2 && id.as_bytes().get(1) == Some(&b':') {
+            return Some(id.to_string());
+        }
+        let rest = id.strip_prefix('{')?;
+        let (guid, tail) = rest.split_once("}\\")?;
+        let g = GUID::try_from(guid).ok()?;
+        let base = SHGetKnownFolderPath(&g, KF_FLAG_DEFAULT, None).ok()?;
+        let b = base.to_string().ok();
+        CoTaskMemFree(Some(base.0 as *const _));
+        Some(format!("{}\\{tail}", b?))
+    })?;
+    let lower = path.to_lowercase();
+    lower.ends_with(".exe").then_some(lower)
+}
+
+/// A version folder like "app-1.0.9024" or "1.2.3": apps that update
+/// themselves move their program into a new one each time.
+fn is_version_dir(name: &str) -> bool {
+    let n = name.strip_prefix("app-").unwrap_or(name);
+    let n = n.trim_start_matches('v');
+    n.contains('.') && n.chars().all(|c| c.is_ascii_digit() || c == '.') && n.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// The Start menu entry with this app id (any case).
+pub fn by_id(id: &str) -> Option<App> {
+    let id = id.to_lowercase();
+    INDEX.lock().ok()?.apps.iter().find(|a| a.id == id).cloned()
+}
+
+/// The Start menu entry that starts this program, and whether the match goes
+/// through an updater (the entry starts e.g. Discord\\Update.exe while the
+/// window comes from Discord\\app-1.0.9\\Discord.exe): such apps are
+/// pinned by their entry, since the program's own path changes every update.
+pub fn for_exe(exe: &str) -> Option<(App, bool)> {
+    let exe = exe.to_lowercase();
+    let index = INDEX.lock().ok()?;
+    if let Some(a) = index.apps.iter().find(|a| a.exe.as_deref() == Some(exe.as_str())) {
+        return Some((a.clone(), false));
+    }
+    // Discord\\app-1.0.9\\Discord.exe: the folder above the version folder.
+    let p = std::path::Path::new(&exe);
+    let ver = p.ancestors().skip(1).find(|d| d.file_name().is_some_and(|n| is_version_dir(&n.to_string_lossy())))?;
+    let root = ver.parent()?.to_string_lossy().into_owned();
+    if root.matches('\\').count() < 2 {
+        return None;
+    }
+    let stem = p.file_stem()?.to_string_lossy().into_owned();
+    index
+        .apps
+        .iter()
+        .filter(|a| a.exe.as_deref().is_some_and(|e| std::path::Path::new(e).parent().is_some_and(|d| d.to_string_lossy() == root)))
+        // Prefer the entry named like the program ("Discord" for Discord.exe).
+        .max_by_key(|a| a.lower.contains(&stem))
+        .map(|a| (a.clone(), true))
+}
+
+/// Whether the index has been built at least once.
+pub fn ready() -> bool {
+    INDEX.lock().map(|i| i.built.is_some()).unwrap_or(false)
 }
 
 unsafe fn display(item: &IShellItem, normal: bool) -> Option<String> {

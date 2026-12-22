@@ -29,18 +29,21 @@ until a newer one arrives or you choose Try again in Settings › About.
   - **Apps:** pinned apps (Dungaw and Pane to start with) and every open app, with their icons.
     A dot means open, the amber bar means in front. Click to bring forward, click again to
     minimize, click with several windows to cycle. Middle-click opens a new one.
-    Right-click: Keep in dock / Remove from dock, Open new window, Close. An app asking for
-    attention gets an amber ring until you open it.
+    Right-click: its recent files, Keep in dock / Remove from dock, Don't show in dock, Open new
+    window, Close. **Scroll** over an open app to change just its volume. An app asking for
+    attention gets an amber ring until you open it. Apps are grouped like on the Windows taskbar:
+    each Chrome or Edge web app gets its own icon, and Steam-style helper windows count as the app.
     **Drag** icons to rearrange; drag an open app among your kept apps to keep it; drag a kept app
     up off the dock to remove it.
   - **Now playing (right side):** cover, song and artist from any app that reports to Windows
-    (Spotify, Dungaw, YouTube in any browser…), with previous / play-pause / next.
-    Click the cover to bring the player forward.
+    (Spotify, Dungaw, YouTube in any browser…), with previous / play-pause / next, tinted with
+    the cover's colour. Click the cover to bring the player forward.
   - **^:** a popup with other apps' tray icons (click and right-click work as on the taskbar).
   - **Wi-Fi, sound and battery (next to ^):** live icons in their own pill. Click for **quick
     settings**, modelled on Windows 11's: Wi-Fi and Bluetooth on and off (`>` for the network
     list or Bluetooth devices), airplane mode, energy saver, accessibility (Magnifier, Narrator,
-    colour filters, sticky keys) and live captions; brightness and volume sliders; battery and a
+    colour filters, sticky keys) and live captions; brightness and volume sliders (`>` after the
+    volume picks your speakers or headphones); battery and a
     Windows Settings gear at the bottom. Scroll on the pill to change the volume. Turn the pill off
     in Settings › Dock to have them inside ^ as tiles instead.
   - **Clock:** opens a calendar with the time (scroll or use the arrows to change month; click the
@@ -83,10 +86,12 @@ until a newer one arrives or you choose Try again in Settings › About.
 | Ctrl+Backspace | Delete the last word |
 | Ctrl+Alt+A | Re-open and re-arrange Pane and Dungaw |
 | Ctrl+Alt+B | Switch between Glint's dock and the Windows taskbar |
+| Ctrl+Alt+Shift+R | Emergency: give Windows its taskbar back and close Glint, even if Glint is stuck |
 
 ## Settings
 
-Right-click the start button (or the tray icon) → **Settings…**: General, Dock (size, auto-hide,
+Right-click the start button (or the tray icon) → **Settings…** (type in its search box to find
+any setting): General, Dock (size, auto-hide,
 what's playing), Windows (startup layout, Pane's share, gap), Apps, Search engine, Shortcuts
 (click one and press the new keys), About (What's new, the welcome tour, the settings file, the log).
 

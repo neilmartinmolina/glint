@@ -2,6 +2,16 @@
 
 ## 0.5.10
 
+- Apps in the dock are matched the way the Windows taskbar does: a window that names its app (Chrome and Edge web apps, Store apps) gets its own icon, names come from the Start menu, and apps that move to a new version folder on every update (Discord-style) stay pinned. Right-click an open app and choose "Don't show in dock" to keep it out (Settings › Dock › Hidden apps brings it back).
+- Scroll over an open app in the dock to change only that app's volume.
+- Right-click an app for its recent files, like a taskbar jump list.
+- Quick settings: the arrow at the end of the volume slider opens Sound output, to pick your speakers or headphones (and the volume mixer).
+- The music part of the dock takes its colour from the album cover (Settings › Dock › Colour from the album).
+- Settings has a search box that finds any setting, typos and all ("taskbar" finds the dock).
+- Ctrl+Alt+Shift+R gives Windows its taskbar back and closes Glint, even when Glint isn't responding (Glint's guard process holds the key).
+- Glint follows Windows' "Animation effects" setting: with it off, magnify, smooth resizing and Settings' scrolling are instant.
+- Glint hands memory back while a game or video is full screen.
+- An app that flashes for attention right as it opens keeps its amber ring.
 - Pinning Steam (and other apps whose window comes from a helper, like Epic's web helper) now pins the app itself, not `steamwebhelper.exe`; old helper pins are repaired automatically.
 - A bigger, roomier dock: 34 px icons with space all around them (15 px by default), more room
   side to side, bolder icons for Wi-Fi, sound, battery and the media controls, and a clock that

@@ -36,6 +36,8 @@ pub const WM_DOCK_MEDIA: u32 = WM_APP + 10;
 const WM_DOCK_STATUS: u32 = WM_APP + 11;
 /// The app in front went full screen or back (from the zoom watcher).
 const WM_DOCK_ZOOM: u32 = WM_APP + 12;
+/// The mixer changed an app's volume (text in `mixer::LAST_ADJUST`).
+const WM_DOCK_APPVOL: u32 = WM_APP + 13;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_SLOW: usize = 2;
@@ -114,6 +116,18 @@ struct AppItem {
     pinned: bool,
     /// How it's written in `pinned =`.
     pin_value: String,
+    /// Other names for the same app: its program's path for an app-id item,
+    /// "aumid:<id>" for a program the Start menu knows by an id, or
+    /// "root:<folder>\\" for apps that move between version folders.
+    also: Vec<String>,
+}
+
+impl AppItem {
+    /// Whether this item is the app `ident` (a key-style identity).
+    fn is(&self, ident: &str) -> bool {
+        self.key == ident
+            || self.also.iter().any(|a| a == ident || (a.starts_with("root:") && ident.starts_with(&a[5..]) && ident.ends_with(".exe")))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -194,6 +208,8 @@ struct Dock {
     hwnd: HWND,
     label: HWND,
     label_text: String,
+    /// Where an app-volume label goes (screen x of the icon's centre, dock top).
+    appvol_at: (i32, i32),
     items: Vec<AppItem>,
     /// Order running (unpinned) apps first appeared in, so they don't jump.
     running_order: Vec<String>,
@@ -204,6 +220,8 @@ struct Dock {
     now: Option<Now>,
     art: Option<Icon>,
     art_bytes: Option<Vec<u8>>,
+    /// The cover's colour (0x00BBGGRR), when it has one.
+    art_tint: Option<u32>,
     hover: Option<Spot>,
     tracking: bool,
     scale: f32,
@@ -262,6 +280,18 @@ thread_local! {
 /// zoom watcher thread).
 static ZOOMED: AtomicBool = AtomicBool::new(false);
 static ZOOM_TARGET: AtomicIsize = AtomicIsize::new(0);
+/// The dock window, for other threads.
+static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// From any thread: re-read the open windows (the Start menu list is ready).
+pub fn refresh_from_any_thread() {
+    let h = DOCK_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_DOCK_ZOOM, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 fn with<R>(f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
     DOCK.with(|d| d.try_borrow_mut().ok().and_then(|mut d| d.as_mut().map(f)))
@@ -345,6 +375,7 @@ pub fn create(hinst: HINSTANCE) {
                 hwnd,
                 label,
                 label_text: String::new(),
+                appvol_at: (0, 0),
                 items: Vec::new(),
                 running_order: Vec::new(),
                 icons: HashMap::new(),
@@ -353,6 +384,7 @@ pub fn create(hinst: HINSTANCE) {
                 now: None,
                 art: None,
                 art_bytes: None,
+                art_tint: None,
                 hover: None,
                 tracking: false,
                 scale: 0.0,
@@ -394,6 +426,8 @@ pub fn create(hinst: HINSTANCE) {
         SHELL_MSG.with(|m| m.set(RegisterWindowMessageW(w!("SHELLHOOK"))));
         let _ = RegisterShellHookWindow(hwnd);
         start_zoom_watch(hwnd);
+        DOCK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        crate::apps::on_first_ready(refresh_from_any_thread);
     }
 }
 
@@ -691,6 +725,15 @@ fn file_description(path: &str) -> Option<String> {
     }
 }
 
+/// Whether settings say never to show this program (or app id) in the dock.
+fn hidden(cfg: &Config, exe: &str, aumid: Option<&str>) -> bool {
+    if cfg.dock_hidden.is_empty() {
+        return false;
+    }
+    let file = exe.rsplit('\\').next().unwrap_or(exe);
+    cfg.dock_hidden.iter().any(|h| h == exe || h == file || aumid.is_some_and(|a| a == h))
+}
+
 fn pinned_items(cfg: &Config, names: &mut HashMap<String, String>) -> Vec<AppItem> {
     let mut out = Vec::new();
     for p in &cfg.pinned {
@@ -711,27 +754,41 @@ fn pinned_items(cfg: &Config, names: &mut HashMap<String, String>) -> Vec<AppIte
                 windows: Vec::new(),
                 pinned: true,
                 pin_value: p.clone(),
+                also: Vec::new(),
             });
         } else if let Some(id) = p.strip_prefix(r"shell:AppsFolder\").or_else(|| p.strip_prefix(r"shell:appsfolder\")) {
+            let entry = crate::apps::by_id(id);
+            let mut also = Vec::new();
+            if let Some(exe) = entry.as_ref().and_then(|a| a.exe.clone()) {
+                // Update.exe-style launchers: windows come from version folders beside it.
+                if let Some(dir) = std::path::Path::new(&exe).parent() {
+                    also.push(format!("root:{}\\", dir.to_string_lossy()));
+                }
+                also.push(exe);
+            }
             out.push(AppItem {
                 key: format!("aumid:{}", id.to_lowercase()),
-                name: display_name(p, names),
+                name: entry.map(|a| a.name).unwrap_or_else(|| display_name(p, names)),
                 launch: Some(Launch::Shell(p.clone())),
                 icon_target: p.clone(),
                 windows: Vec::new(),
                 pinned: true,
                 pin_value: p.clone(),
+                also,
             });
         } else {
             let path = PathBuf::from(util::expand(p));
+            let key = path.to_string_lossy().to_lowercase();
+            let entry = crate::apps::for_exe(&key).map(|(a, _)| a);
             out.push(AppItem {
-                key: path.to_string_lossy().to_lowercase(),
+                key,
                 name: display_name(&path.to_string_lossy(), names),
                 launch: Some(Launch::Exe(path.clone())),
                 icon_target: path.to_string_lossy().into_owned(),
                 windows: Vec::new(),
                 pinned: true,
                 pin_value: p.clone(),
+                also: entry.map(|a| vec![format!("aumid:{}", a.id)]).unwrap_or_default(),
             });
         }
     }
@@ -768,27 +825,71 @@ pub fn refresh() {
     let mut running: Vec<AppItem> = Vec::new();
     for w in windows {
         let aumid = ids.entry(w.hwnd.0 as isize).or_insert_with(|| icons::window_app_id(w.hwnd).map(|a| a.to_lowercase())).clone();
-        let aumid_key = aumid.as_ref().map(|a| format!("aumid:{a}"));
         let frame_host = w.exe.ends_with("applicationframehost.exe");
-        let found = items
-            .iter_mut()
-            .chain(running.iter_mut())
-            .find(|i| aumid_key.as_deref() == Some(i.key.as_str()) || (!frame_host && i.key == w.exe));
+        if hidden(&cfg, &w.exe, aumid.as_deref()) {
+            continue;
+        }
+        // A window that names its app (a Chrome or Edge web app, a Store
+        // app, an app with several programs) goes by that app when the Start
+        // menu knows it, so each web app gets its own icon like on the
+        // Windows taskbar. Otherwise it goes by its program.
+        let entry = aumid.as_deref().filter(|_| crate::apps::ready()).and_then(crate::apps::by_id);
+        // Web apps start through another program (chrome_proxy.exe): those
+        // stay apart from the browser. An app whose entry is its own program
+        // still joins the program's icon.
+        let apart = entry.as_ref().is_some_and(|e| e.exe.as_deref().is_some_and(|x| x != w.exe));
+        let entry = entry.filter(|_| apart || frame_host);
+        let aumid_key = aumid.as_ref().map(|a| format!("aumid:{a}"));
+        let found = items.iter_mut().chain(running.iter_mut()).find(|i| {
+            if let Some(k) = &aumid_key {
+                if i.is(k) {
+                    return true;
+                }
+                if entry.is_some() {
+                    return false;
+                }
+            }
+            !frame_host && i.is(&w.exe)
+        });
         if let Some(item) = found {
             item.windows.push(w.hwnd);
             continue;
         }
-        let (key, icon_target, pin_value, launch) = match (&aumid, frame_host) {
+        let item = match (&aumid, frame_host, &entry) {
             // Store apps live inside ApplicationFrameHost: go by their app id.
-            (Some(a), true) => {
+            (Some(a), true, _) | (Some(a), false, Some(_)) => {
                 let t = format!(r"shell:AppsFolder\{a}");
-                (format!("aumid:{a}"), t.clone(), t.clone(), Some(Launch::Shell(t)))
+                let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| display_name(&t, &mut names));
+                let also = if frame_host { Vec::new() } else { vec![w.exe.clone()] };
+                AppItem { key: format!("aumid:{a}"), name, launch: Some(Launch::Shell(t.clone())), icon_target: t.clone(), windows: vec![w.hwnd], pinned: false, pin_value: t, also }
             }
-            (_, true) => continue,
-            _ => (w.exe.clone(), w.exe.clone(), w.exe.clone(), Some(Launch::Exe(PathBuf::from(&w.exe)))),
+            (_, true, _) => continue,
+            _ => match crate::apps::for_exe(&w.exe) {
+                // Apps that move to a new version folder each update are
+                // kept by their Start menu entry, which doesn't move.
+                Some((a, true)) => AppItem {
+                    key: format!("aumid:{}", a.id),
+                    name: a.name.clone(),
+                    launch: Some(Launch::Shell(a.target.clone())),
+                    icon_target: w.exe.clone(),
+                    windows: vec![w.hwnd],
+                    pinned: false,
+                    pin_value: a.target.clone(),
+                    also: vec![w.exe.clone()],
+                },
+                found => AppItem {
+                    key: w.exe.clone(),
+                    name: display_name(&w.exe, &mut names),
+                    launch: Some(Launch::Exe(PathBuf::from(&w.exe))),
+                    icon_target: w.exe.clone(),
+                    windows: vec![w.hwnd],
+                    pinned: false,
+                    pin_value: w.exe.clone(),
+                    also: found.map(|(a, _)| vec![format!("aumid:{}", a.id)]).unwrap_or_default(),
+                },
+            },
         };
-        let name = display_name(&icon_target, &mut names);
-        running.push(AppItem { key, name, launch, icon_target, windows: vec![w.hwnd], pinned: false, pin_value });
+        running.push(item);
     }
     // Keep running apps in the order they first showed up.
     order.retain(|k| running.iter().any(|r| &r.key == k));
@@ -803,6 +904,12 @@ pub fn refresh() {
     let scale = layout::primary_scale() * cfg.dock_size;
     let fg = unsafe { GetForegroundWindow() };
     let (mut fullscreen, maximized) = front_state(fg);
+    // A game or video took the whole screen: give memory back while it
+    // plays (Glint is out of sight anyway).
+    if fullscreen && !ZOOMED.swap(fullscreen, Ordering::Relaxed) {
+        util::log("full-screen app in front: trimming memory");
+        util::trim_memory();
+    }
     ZOOMED.store(fullscreen, Ordering::Relaxed);
     // "Hide for full-screen apps" off: the dock stays even over games.
     if !cfg.dock_autohide {
@@ -904,7 +1011,9 @@ fn update_media(repaint: bool) {
         let new_bytes = now.as_ref().and_then(|n| n.art.clone());
         if new_bytes != d.art_bytes {
             let size = (ICON * d.scale).round() as i32;
-            d.art = new_bytes.as_ref().and_then(|b| media::decode_cover(b, size.max(1)));
+            let decoded = new_bytes.as_ref().and_then(|b| media::decode_cover_tint(b, size.max(1)));
+            d.art_tint = decoded.as_ref().and_then(|(_, t)| *t);
+            d.art = decoded.map(|(i, _)| i);
             d.art_bytes = new_bytes;
         }
         let shape_changed = d.now.is_some() != now.is_some();
@@ -1152,7 +1261,7 @@ fn shown_lefts(d: &Dock, g: &Geometry) -> HashMap<String, i32> {
 /// Starts smooth resizing after the items changed, from the old width and
 /// slot positions. Returns whether anything moves.
 fn begin_layout_anim(d: &mut Dock, from_width: i32, from: HashMap<String, i32>) -> bool {
-    let on = d.enabled && d.config.as_ref().is_some_and(|c| c.dock_animate) && unsafe { IsWindowVisible(d.hwnd).as_bool() };
+    let on = d.enabled && d.config.as_ref().is_some_and(|c| c.dock_animate) && !util::reduced_motion() && unsafe { IsWindowVisible(d.hwnd).as_bool() };
     if !on || from_width <= 0 {
         return false;
     }
@@ -1204,7 +1313,7 @@ fn icon_scale(d: &Dock, g: &Geometry, i: usize, cx: i32) -> f32 {
 fn magnify_tick(hwnd: HWND) {
     let done = with(|d| {
         let want = if d.mouse_x.is_some() && d.config.as_ref().is_some_and(|c| c.dock_magnify) && d.drag.is_none() { 1.0 } else { 0.0 };
-        let step = 0.16;
+        let step = if util::reduced_motion() { 1.0 } else { 0.16 };
         d.magnify = if want > d.magnify { (d.magnify + step).min(1.0) } else { (d.magnify - step).max(0.0) };
         (d.magnify - want).abs() < f32::EPSILON
     })
@@ -1447,6 +1556,9 @@ const M_NEW: u32 = 1;
 const M_PIN: u32 = 2;
 const M_UNPIN: u32 = 3;
 const M_CLOSE: u32 = 4;
+const M_HIDE: u32 = 5;
+/// Recent files: M_RECENT + n.
+const M_RECENT: u32 = 100;
 const M_START_SETTINGS: u32 = 10;
 const M_START_WINDOWS: u32 = 11;
 const M_START_TAKEOVER: u32 = 12;
@@ -1459,6 +1571,7 @@ fn context_menu(spot: Spot) {
         _ => None,
     };
     let mut items = Vec::new();
+    let mut recent_files: Vec<(String, std::path::PathBuf)> = Vec::new();
     match spot {
         Spot::Start => {
             items.push(Item::action(M_START_WINDOWS, "Windows Start menu"));
@@ -1469,11 +1582,25 @@ fn context_menu(spot: Spot) {
         }
         Spot::App(_) => {
             let Some(it) = &item else { return };
+            // Its recent files, like a taskbar jump list.
+            let exe = std::iter::once(&it.key).chain(it.also.iter()).find(|e| e.ends_with(".exe") && !e.starts_with("root:")).cloned();
+            let files = exe.map(|e| crate::recents::for_program(&e, 6)).unwrap_or_default();
+            if !files.is_empty() {
+                items.push(Item::Header("Recent".into()));
+                for (n, (label, _)) in files.iter().enumerate() {
+                    items.push(Item::action(M_RECENT + n as u32, label.clone()));
+                }
+                items.push(Item::Separator);
+            }
+            recent_files = files;
             items.push(Item::Header(it.name.clone()));
             if it.launch.is_some() {
                 items.push(Item::action(M_NEW, if it.windows.is_empty() { "Open" } else { "Open new window" }));
             }
             items.push(if it.pinned { Item::action(M_UNPIN, "Remove from dock") } else { Item::action(M_PIN, "Keep in dock") });
+            if !it.pinned && !it.windows.is_empty() {
+                items.push(Item::action(M_HIDE, "Don't show in dock"));
+            }
             if !it.windows.is_empty() {
                 items.push(Item::Separator);
                 items.push(Item::action(M_CLOSE, if it.windows.len() > 1 { "Close all windows" } else { "Close window" }));
@@ -1493,6 +1620,11 @@ fn context_menu(spot: Spot) {
                     launch(it);
                 }
             }
+            M_HIDE => {
+                if let Some(it) = &item {
+                    hide_app(it);
+                }
+            }
             M_PIN | M_UNPIN => {
                 if let Some(it) = &item {
                     set_pinned(it, cmd == M_PIN);
@@ -1503,6 +1635,11 @@ fn context_menu(spot: Spot) {
                     for w in &it.windows {
                         let _ = PostMessageW(Some(*w), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
+                }
+            }
+            c if (M_RECENT..M_RECENT + 20).contains(&c) => {
+                if let Some((_, lnk)) = recent_files.get((c - M_RECENT) as usize) {
+                    util::shell_open(&lnk.to_string_lossy());
                 }
             }
             M_START_WINDOWS => open_windows_start(),
@@ -1551,6 +1688,21 @@ fn set_pinned(item: &AppItem, pin: bool) {
         list.retain(|p| !p.eq_ignore_ascii_case(&item.pin_value));
     }
     crate::save_setting("pinned", &list.join(" | "));
+}
+
+/// Adds an app to `dock_hidden =`: by app id for app-id items, else by
+/// program file name (so it stays hidden after the app moves folders).
+fn hide_app(item: &AppItem) {
+    let Some(cfg) = with(|d| d.config.clone()).flatten() else { return };
+    let ident = match item.key.strip_prefix("aumid:") {
+        Some(id) => id.to_string(),
+        None => item.key.rsplit('\\').next().unwrap_or(&item.key).to_string(),
+    };
+    let mut list = cfg.dock_hidden.clone();
+    if !list.contains(&ident) {
+        list.push(ident);
+    }
+    crate::save_setting("dock_hidden", &list.join(" | "));
 }
 
 /// Replaces pinned helper programs with the program they belong to.
@@ -1983,6 +2135,38 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let spot = with(|d| spot_at(d, pt.x, pt.y)).flatten();
             let pill = with(|d| d.config.as_ref().is_none_or(|c| c.status_pill)).unwrap_or(true);
             let on_pill = matches!(spot, Some(Spot::Status(_)));
+            if let Some(Spot::App(i)) = spot {
+                // Scroll over an open app: only that app's volume.
+                let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                let job = with(|d| {
+                    let it = d.items.get(i).filter(|it| !it.windows.is_empty())?;
+                    let mut pids = Vec::new();
+                    let mut exes = Vec::new();
+                    for w in &it.windows {
+                        let mut pid = 0u32;
+                        GetWindowThreadProcessId(*w, Some(&mut pid));
+                        if pid != 0 && !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
+                    }
+                    for e in std::iter::once(&it.key).chain(it.also.iter()) {
+                        if e.ends_with(".exe") && !e.starts_with("root:") {
+                            exes.push(e.clone());
+                        }
+                    }
+                    let g = geometry(d);
+                    let r = g.apps.get(i).copied().unwrap_or_default();
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut wr);
+                    d.appvol_at = (wr.left + (r.left + r.right) / 2, wr.top);
+                    Some((pids, exes, it.name.clone()))
+                })
+                .flatten();
+                if let Some((pids, exes, name)) = job {
+                    crate::mixer::adjust(pids, exes, name, notches * 0.02, (hwnd, WM_DOCK_APPVOL));
+                }
+                return LRESULT(0);
+            }
             if on_pill || (spot == Some(Spot::Tray) && !pill) {
                 let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 status::change_volume(notches * 0.02);
@@ -2019,12 +2203,21 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             refresh();
             LRESULT(0)
         }
+        WM_DOCK_APPVOL => {
+            let text = crate::mixer::LAST_ADJUST.lock().ok().and_then(|mut l| l.take());
+            if let (Some(t), Some((cx, top))) = (text, with(|d| d.appvol_at)) {
+                show_label_text(&t, cx, top);
+            }
+            LRESULT(0)
+        }
         m if m != 0 && m == SHELL_MSG.with(|s| s.get()) => {
             let target = HWND(lp.0 as *mut _);
             match wp.0 as u32 {
                 SH_FLASH => {
                     let added = with(|d| {
-                        let new = !d.flashing.contains(&target) && d.items.iter().any(|i| i.windows.contains(&target));
+                        // Kept even for a window the dock hasn't listed yet (just
+                        // opened): the ring shows once it's listed.
+                        let new = !d.flashing.contains(&target);
                         if new {
                             d.flashing.push(target);
                         }
@@ -2084,6 +2277,13 @@ unsafe extern "system" fn label_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 }
 
 // --- Painting ------------------------------------------------------------
+
+/// `a` moved toward `b` by `t` (0..1).
+fn mix(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
+    let ch = |c: u32, sh: u32| ((c >> sh) & 0xFF) as f32;
+    let m = |sh: u32| (ch(a.0, sh) + (ch(b.0, sh) - ch(a.0, sh)) * t).round() as u32;
+    COLORREF(m(0) | (m(8) << 8) | (m(16) << 16))
+}
 
 fn make_fonts(scale: f32) -> Fonts {
     let font = |px: f32, weight: i32, face: PCWSTR| unsafe {
@@ -2241,7 +2441,16 @@ unsafe fn paint(hwnd: HWND) {
 
         // Now playing.
         if let (Some(now), Some(art_r), Some(text_r)) = (&d.now, g.art, g.text) {
-            if d.hover == Some(Spot::Art) {
+            let tint = d.art_tint.filter(|_| d.config.as_ref().is_some_and(|c| c.media_tint)).map(COLORREF);
+            let wash = tint.map(|t| mix(BG, t, if d.hover == Some(Spot::Art) { 0.30 } else { 0.18 }));
+            if let Some(w) = wash {
+                // A soft wash of the cover's colour behind the music.
+                let pad = px(4.0);
+                let right = g.next.map_or(text_r.right, |n| n.right) + pad;
+                let r = RECT { left: art_r.left - pad, top: art_r.top - pad, right, bottom: art_r.bottom + pad };
+                round_fill(mem, r, px(12.0), w);
+            }
+            if d.hover == Some(Spot::Art) && tint.is_none() {
                 let pad = px(4.0);
                 round_fill(
                     mem,
@@ -2251,7 +2460,7 @@ unsafe fn paint(hwnd: HWND) {
                 );
             }
             match &d.art {
-                Some(a) => icons::draw_rounded(mem, a.bmp, a.size, art_r, px(8.0), if d.hover == Some(Spot::Art) { ROW_SEL } else { BG }),
+                Some(a) => icons::draw_rounded(mem, a.bmp, a.size, art_r, px(8.0), wash.unwrap_or(if d.hover == Some(Spot::Art) { ROW_SEL } else { BG })),
                 None => {
                     round_fill(mem, art_r, px(8.0), ROW_SEL);
                     text(mem, glyphs::MUSIC_NOTE, art_r, f.icon, ACCENT, DT_CENTER);
@@ -2261,7 +2470,7 @@ unsafe fn paint(hwnd: HWND) {
             let title = if now.title.is_empty() { "Playing".to_string() } else { now.title.clone() };
             text(mem, &title, RECT { bottom: mid + px(1.0), top: mid - px(17.0), ..text_r }, f.title, TEXT, DT_LEFT);
             let sub = if now.artist.is_empty() { app_label(&now.app_id) } else { now.artist.clone() };
-            text(mem, &sub, RECT { top: mid + px(1.0), bottom: mid + px(17.0), ..text_r }, f.small, DIM, DT_LEFT);
+            text(mem, &sub, RECT { top: mid + px(1.0), bottom: mid + px(17.0), ..text_r }, f.small, tint.map_or(DIM, |t| mix(DIM, t, 0.6)), DT_LEFT);
             let buttons = [
                 (g.prev, Spot::Prev, glyphs::SKIP_BACK),
                 (g.play, Spot::Play, if now.playing { glyphs::PAUSE } else { glyphs::PLAY }),
@@ -2273,7 +2482,7 @@ unsafe fn paint(hwnd: HWND) {
                     if hot {
                         hover_bg(r);
                     }
-                    text(mem, glyph, r, f.icon_fill, if hot { ACCENT } else { TEXT }, DT_CENTER);
+                    text(mem, glyph, r, f.icon_fill, if hot { tint.unwrap_or(ACCENT) } else { TEXT }, DT_CENTER);
                 }
             }
         }

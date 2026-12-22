@@ -117,3 +117,42 @@ fn windows_recent(n: usize) -> Vec<PathBuf> {
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found.into_iter().take(n).map(|(_, p)| p).collect()
 }
+
+/// Recent files that open in `exe` (lowercase path), newest first, as their
+/// shortcuts in Windows' Recent folder: what a taskbar jump list shows.
+/// Folders count for File Explorer.
+pub fn for_program(exe: &str, n: usize) -> Vec<(String, PathBuf)> {
+    let explorer = exe.ends_with("\\explorer.exe");
+    let mut assoc: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for lnk in windows_recent(150) {
+        let Some(stem) = lnk.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        let ext = Path::new(&stem).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase()));
+        let mine = match ext {
+            None => explorer,
+            Some(ext) => assoc.entry(ext.clone()).or_insert_with(|| handler(&ext)).as_deref() == Some(exe),
+        };
+        if mine {
+            out.push((stem, lnk));
+            if out.len() >= n {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The program that opens files of this type, lowercase.
+fn handler(ext: &str) -> Option<String> {
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE};
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe {
+        AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, &HSTRING::from(ext), PCWSTR::null(), Some(PWSTR(buf.as_mut_ptr())), &mut len)
+            .ok()
+            .ok()?;
+    }
+    let s = crate::util::from_wide(&buf).to_lowercase();
+    (!s.is_empty()).then_some(s)
+}

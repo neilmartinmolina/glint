@@ -25,6 +25,7 @@ mod keys;
 mod layout;
 mod media;
 mod menu;
+mod mixer;
 mod net;
 mod panels;
 mod preview;

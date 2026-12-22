@@ -50,6 +50,8 @@ pub struct Config {
     pub takeover: bool,
     /// Dock apps: "dungaw", "pane", an exe path, or a shell:AppsFolder\… id.
     pub pinned: Vec<String>,
+    /// Programs or app ids never shown in the dock (lowercase).
+    pub dock_hidden: Vec<String>,
     /// A tap of the Windows key opens Glint's start menu (with takeover on).
     pub windows_key_glint: bool,
     /// The dock's size: 0.85 (small), 1.0 (medium) or 1.25 (large).
@@ -58,6 +60,8 @@ pub struct Config {
     pub dock_autohide: bool,
     /// Show what's playing in the dock.
     pub dock_media: bool,
+    /// Tint the dock's media part with the album cover's colour.
+    pub media_tint: bool,
     /// Live window previews when hovering an open app in the dock.
     pub previews: bool,
     /// Wi-Fi, sound and battery in their own pill next to the ^.
@@ -127,6 +131,10 @@ takeover = true
 # Apps kept in the dock, in order, separated by |. Use dungaw, pane, a
 # program's path, or right-click an app in the dock and choose "Keep in dock".
 pinned = dungaw | pane
+# Programs never shown in the dock, separated by |: a program's file name
+# (updater.exe), its path, or an app id. Right-click an app in the dock and
+# choose "Don't show in dock" to add one.
+dock_hidden =
 # What a tap of the Windows key opens while Glint's dock is on: glint (its
 # start menu) or windows (Windows' Start). Win+E, Win+L etc. always work.
 windows_key = glint
@@ -135,6 +143,8 @@ windows_key = glint
 dock_size = medium
 dock_autohide = true
 dock_media = true
+# Colour the music part of the dock from the album cover.
+media_tint = true
 # Live previews of an app's windows when you hover it in the dock.
 previews = true
 # Wi-Fi, sound and battery next to the ^ (off: inside the ^ popup).
@@ -333,6 +343,7 @@ pub fn set(c: &mut Config, key: &str, value: &str) -> Option<bool> {
             _ => false,
         },
         "dock_media" => boolean(&value).map(|v| c.dock_media = v).is_some(),
+        "media_tint" => boolean(&value).map(|v| c.media_tint = v).is_some(),
         "previews" => boolean(&value).map(|v| c.previews = v).is_some(),
         "status_pill" => boolean(&value).map(|v| c.status_pill = v).is_some(),
         "dock_width" => {
@@ -365,6 +376,10 @@ pub fn set(c: &mut Config, key: &str, value: &str) -> Option<bool> {
         "start_menu_on_launch" => boolean(&value).map(|v| c.start_menu_on_launch = v).is_some(),
         "pinned" => {
             c.pinned = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+            true
+        }
+        "dock_hidden" => {
+            c.dock_hidden = value.split('|').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).collect();
             true
         }
         "start_at_login" => boolean(&value).map(|v| c.start_at_login = v).is_some(),
@@ -404,12 +419,14 @@ impl Config {
             && self.dock_size == o.dock_size
             && self.dock_autohide == o.dock_autohide
             && self.dock_media == o.dock_media
+            && self.media_tint == o.media_tint
             && self.status_pill == o.status_pill
             && self.dock_width == o.dock_width
             && self.dock_padding == o.dock_padding
             && self.dock_magnify == o.dock_magnify
             && self.dock_animate == o.dock_animate
             && self.clock_layout == o.clock_layout
+            && self.dock_hidden == o.dock_hidden
     }
 
     pub fn same_widgets(&self, o: &Config) -> bool {
@@ -449,10 +466,12 @@ fn parse_defaults() -> Config {
         gap: 8,
         takeover: true,
         pinned: vec!["dungaw".into(), "pane".into()],
+        dock_hidden: Vec::new(),
         windows_key_glint: true,
         dock_size: 1.0,
         dock_autohide: true,
         dock_media: true,
+        media_tint: true,
         previews: true,
         status_pill: true,
         dock_width: 1.3,

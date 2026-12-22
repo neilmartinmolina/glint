@@ -34,6 +34,8 @@ const WM_QUICK_BRIGHTNESS: u32 = WM_APP + 41;
 const WM_QUICK_BT: u32 = WM_APP + 42;
 /// From the password box: Enter (wparam 1) or Esc (0).
 const WM_QUICK_JOIN: u32 = WM_APP + 43;
+/// The sound outputs were read (or the default changed).
+const WM_QUICK_SOUND: u32 = WM_APP + 44;
 /// While the Wi-Fi page is open: re-read the networks.
 const TIMER_WIFI: usize = 1;
 
@@ -72,6 +74,7 @@ enum Page {
     Access,
     WiFi,
     Bluetooth,
+    Sound,
 }
 
 /// Most rows a list page shows.
@@ -113,6 +116,8 @@ enum Item {
     /// A paired Bluetooth device / a new one, by index.
     Paired(usize),
     New(usize),
+    /// A speaker or headphones, by index into `mixer::OUTPUTS`.
+    Output(usize),
     Header(&'static str),
     Note(String),
 }
@@ -410,6 +415,14 @@ fn items(q: &Quick) -> Vec<Item> {
                 if q.joining.as_deref() == Some(n.ssid.as_str()) {
                     v.push(Item::Password);
                 }
+            }
+        }
+        Page::Sound => {
+            v.push(Item::Header("Play sound through"));
+            match crate::mixer::OUTPUTS.lock().ok().and_then(|o| o.clone()) {
+                None => v.push(Item::Note("Looking\u{2026}".into())),
+                Some(o) if o.is_empty() => v.push(Item::Note("No speakers or headphones".into())),
+                Some(o) => v.extend((0..o.len().min(MAX_ROWS)).map(Item::Output)),
             }
         }
         Page::Bluetooth => {
@@ -903,9 +916,14 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             crate::dock::status_changed();
         }
         Hit::Mixer => {
-            hide();
-            util::shell_open("ms-settings:apps-volume");
-            return;
+            close_password();
+            with(|q| {
+                q.page = Page::Sound;
+                q.hover = None;
+                q.message = None;
+            });
+            crate::mixer::read_outputs((hwnd, WM_QUICK_SOUND));
+            resize(hwnd);
         }
         Hit::Battery => {
             let anchor = page_anchor(hwnd);
@@ -953,8 +971,25 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
         Hit::Link => {
             let page = with(|q| q.page).unwrap_or(Page::Main);
             hide();
-            util::shell_open(if page == Page::WiFi { "ms-settings:network-wifi" } else { "ms-settings:bluetooth" });
+            util::shell_open(match page {
+                Page::WiFi => "ms-settings:network-wifi",
+                Page::Sound => "ms-settings:apps-volume",
+                _ => "ms-settings:bluetooth",
+            });
             return;
+        }
+        Hit::Row(i) if with(|q| q.page) == Some(Page::Sound) => {
+            let Some(item) = with(|q| geo(hwnd, q).rows.get(i).map(|r| r.1.clone())).flatten() else { return };
+            if let Item::Output(n) = item {
+                let out = crate::mixer::OUTPUTS.lock().ok().and_then(|o| o.as_ref().and_then(|o| o.get(n).cloned()));
+                if let Some(o) = out.filter(|o| !o.default) {
+                    with(|q| q.message = Some(format!("Switching to {}\u{2026}", o.name)));
+                    crate::mixer::set_default(o.id, (hwnd, WM_QUICK_SOUND));
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
         }
         Hit::Join => join(hwnd),
         Hit::Row(i) if matches!(with(|q| q.page), Some(Page::WiFi) | Some(Page::Bluetooth)) => {
@@ -1159,6 +1194,13 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             SetTextColor(dc, TEXT);
             SetBkColor(dc, ROW_SEL);
             LRESULT(with(|q| q.edit_brush).unwrap_or_default().0 as isize)
+        }
+        WM_QUICK_SOUND => {
+            with(|q| q.message = None);
+            resize(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            crate::dock::status_changed();
+            LRESULT(0)
         }
         WM_QUICK_BT => {
             resize(hwnd);
@@ -1393,7 +1435,7 @@ unsafe fn paint(hwnd: HWND) {
                 if hot(Hit::Mixer) {
                     round_fill(mem, g.mixer, px(8.0), HOT);
                 }
-                text_at(mem, glyphs::SLIDERS_HORIZONTAL, g.mixer, f.icon, TEXT, DT_CENTER);
+                text_at(mem, glyphs::CARET_RIGHT, g.mixer, f.icon, TEXT, DT_CENTER);
             }
             _ => {
                 if hot(Hit::Back) {
@@ -1403,6 +1445,7 @@ unsafe fn paint(hwnd: HWND) {
                 let title = match q.page {
                     Page::WiFi => "Wi-Fi",
                     Page::Bluetooth => "Bluetooth",
+                    Page::Sound => "Sound output",
                     _ => "Accessibility",
                 };
                 let title_r = RECT { left: g.back.right + px(8.0), top: g.back.top, right: g.w - pad - px(52.0), bottom: g.back.bottom };
@@ -1495,6 +1538,22 @@ unsafe fn paint(hwnd: HWND) {
                                 action(r, label);
                             }
                         }
+                        Item::Output(n) => {
+                            let outs = crate::mixer::OUTPUTS.lock().ok().and_then(|o| o.clone()).unwrap_or_default();
+                            let Some(o) = outs.get(*n) else { continue };
+                            if hover {
+                                round_fill(mem, r, px(8.0), HOT);
+                            }
+                            let (cx, cy) = icon_at(&r);
+                            let color = if o.default { ACCENT } else { TEXT };
+                            crate::sysicons::speaker(mem, cx, cy, 20.0 * s, Some(if o.default { 1.0 } else { 0.0 }), false, color, LINE);
+                            two_lines(r, &o.name, if o.default { "Playing here" } else { "" }, color, if hover && !o.default { 110 } else { 12 });
+                            if o.default {
+                                text_at(mem, glyphs::CHECK, RECT { left: r.right - px(40.0), right: r.right - px(8.0), ..r }, f.caret, ACCENT, DT_CENTER);
+                            } else if hover {
+                                action(r, "Use this");
+                            }
+                        }
                         Item::Access(n) => {
                             if hover {
                                 round_fill(mem, r, px(8.0), HOT);
@@ -1511,10 +1570,11 @@ unsafe fn paint(hwnd: HWND) {
                         round_fill(mem, l, px(8.0), HOT);
                     }
                     // A note on what's happening replaces the link meanwhile.
-                    let note = if q.page == Page::WiFi { q.message.clone() } else { bt.note.clone() };
+                    let note = if matches!(q.page, Page::WiFi | Page::Sound) { q.message.clone() } else { bt.note.clone() };
                     let label = match (note, q.page) {
                         (Some(m), _) => m,
                         (None, Page::WiFi) => "More Wi-Fi settings".into(),
+                        (None, Page::Sound) => "Volume mixer".into(),
                         (None, _) => "More Bluetooth settings".into(),
                     };
                     text_at(mem, &label, RECT { left: l.left + px(12.0), right: l.right - px(36.0), ..l }, f.body, ACCENT, DT_LEFT);

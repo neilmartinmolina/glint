@@ -279,3 +279,26 @@ pub unsafe fn draw_text(
     }
     DrawTextW(dc, w, r, flags)
 }
+
+/// Windows' Accessibility › Visual effects › Animation effects is off:
+/// Glint skips its own animations too. Read at most every 2 seconds.
+pub fn reduced_motion() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    // Bit 63: value, low bits: when it was read (ms since an epoch of our own).
+    static CACHE: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let c = CACHE.load(Ordering::Relaxed);
+    let at = c & !(1 << 63);
+    if at != 0 && now.saturating_sub(at) < 2000 {
+        return c >> 63 == 1;
+    }
+    let mut on = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    let reduced = !on.as_bool();
+    CACHE.store(now | ((reduced as u64) << 63), Ordering::Relaxed);
+    reduced
+}

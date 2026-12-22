@@ -155,6 +155,12 @@ fn cover(s: &Session) -> windows::core::Result<Option<Vec<u8>>> {
 /// Decodes cover bytes into a `size`×`size` premultiplied bitmap
 /// (center-cropped to a square).
 pub fn decode_cover(bytes: &[u8], size: i32) -> Option<icons::Icon> {
+    decode_cover_tint(bytes, size).map(|(i, _)| i)
+}
+
+/// The cover and its colour: the most vivid colours in it, averaged, then
+/// lifted to read well on Glint's dark surfaces (as 0x00BBGGRR).
+pub fn decode_cover_tint(bytes: &[u8], size: i32) -> Option<(icons::Icon, Option<u32>)> {
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = SHCreateMemStream(Some(bytes))?;
@@ -182,6 +188,61 @@ pub fn decode_cover(bytes: &[u8], size: i32) -> Option<icons::Icon> {
             let _ = DeleteObject(HBITMAP(dib.0).into());
             return None;
         }
-        Some(icons::Icon { bmp: dib, size })
+        let tint = cover_color(buf);
+        Some((icons::Icon { bmp: dib, size }, tint))
     }
+}
+
+/// Premultiplied BGRA pixels -> an accent colour, or None for grey covers.
+fn cover_color(px: &[u8]) -> Option<u32> {
+    let (mut r, mut g, mut b, mut wsum) = (0f32, 0f32, 0f32, 0f32);
+    for p in px.chunks_exact(4) {
+        let a = p[3] as f32 / 255.0;
+        if a < 0.5 {
+            continue;
+        }
+        let (pb, pg, pr) = (p[0] as f32 / a, p[1] as f32 / a, p[2] as f32 / a);
+        let max = pr.max(pg).max(pb);
+        let min = pr.min(pg).min(pb);
+        let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
+        // Vivid, not too dark: those carry a cover's colour.
+        let w = sat * sat * (max / 255.0);
+        r += pr * w;
+        g += pg * w;
+        b += pb * w;
+        wsum += w;
+    }
+    if wsum < 1.0 {
+        return None;
+    }
+    let (r, g, b) = (r / wsum, g / wsum, b / wsum);
+    // To HSL, then fixed lightness and enough saturation to read as a colour.
+    let (rf, gf, bf) = (r / 255.0, g / 255.0, b / 255.0);
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    if d < 0.06 {
+        return None;
+    }
+    let h = if max == rf {
+        ((gf - bf) / d).rem_euclid(6.0)
+    } else if max == gf {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    } * 60.0;
+    let (sat, light) = (0.62f32, 0.66f32);
+    let c = (1.0 - (2.0 * light - 1.0).abs()) * sat;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = light - c / 2.0;
+    let (r1, g1, b1) = match h as i32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    Some(to(r1) | (to(g1) << 8) | (to(b1) << 16))
 }

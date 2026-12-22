@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -72,15 +72,51 @@ fn give_back() {
 
 /// Runs the guard until Glint is gone.
 pub fn run(pid: u32) {
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+    let Ok(process) = (unsafe {
+        OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | windows::Win32::System::Threading::PROCESS_TERMINATE, false, pid)
+    }) else {
         return;
     };
+    // Ctrl+Alt+Shift+R, the emergency way back: the guard holds it, so it
+    // works even when Glint itself is stuck.
+    const HK_RESTORE: i32 = 1;
+    let register = || unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT};
+        RegisterHotKey(None, HK_RESTORE, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'R' as u32).is_ok()
+    };
+    // Right after an update the old guard may still hold it: try again later.
+    let mut restore_key = register();
     let started = Instant::now();
     let mut hung_since: Option<Instant> = None;
     let mut gave_back_for_hang = false;
     loop {
-        if unsafe { WaitForSingleObject(process, 2000) } == WAIT_OBJECT_0 {
+        if !restore_key {
+            restore_key = register();
+        }
+        let woke = unsafe { MsgWaitForMultipleObjects(Some(&[process]), false, 2000, QS_HOTKEY) };
+        if woke == WAIT_OBJECT_0 {
             break;
+        }
+        let mut msg = MSG::default();
+        let mut restore = false;
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HK_RESTORE {
+                restore = true;
+            }
+        }
+        if restore {
+            util::log("guard: Ctrl+Alt+Shift+R: giving Windows its taskbar back and closing Glint");
+            give_back();
+            match main_window(pid).filter(|h| unsafe { !IsHungAppWindow(*h).as_bool() }) {
+                Some(h) => unsafe {
+                    let _ = PostMessageW(Some(h), WM_CLOSE, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                },
+                // Stuck: end it (as a normal exit, so it isn't restarted).
+                None => unsafe {
+                    let _ = windows::Win32::System::Threading::TerminateProcess(process, 0);
+                },
+            }
+            continue;
         }
         // Not responding for a while: the taskbar comes back so the PC stays
         // usable; Glint is left alone in case it recovers.

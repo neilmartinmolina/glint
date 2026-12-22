@@ -40,6 +40,81 @@ pub fn score(name: &str, q: &str) -> i32 {
     0
 }
 
+/// Settings search: whether every typed word is in `hay` (any case), as a
+/// word start, inside a word, a close relative ("taskbar" finds the dock),
+/// or with one typo for words of four letters or more.
+pub fn matches_all(hay: &str, q: &str) -> bool {
+    const ALIKE: &[&[&str]] = &[
+        &["taskbar", "dock", "bar"],
+        &["volume", "sound", "audio"],
+        &["colour", "color", "tint"],
+        &["hide", "hidden", "show"],
+        &["startup", "login", "sign"],
+        &["look", "theme", "appearance", "style"],
+        &["animation", "motion", "smooth", "animate"],
+        &["keys", "shortcut", "hotkey", "keyboard"],
+        &["music", "media", "playing", "song"],
+        &["icons", "icon", "apps"],
+    ];
+    let hay = hay.to_lowercase();
+    let words: Vec<&str> = hay.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let found = |t: &str| {
+        hay.contains(t)
+            || (t.chars().count() >= 4 && words.iter().any(|w| close(w, t)))
+    };
+    q.to_lowercase().split_whitespace().all(|t| {
+        found(t) || ALIKE.iter().any(|g| g.iter().any(|a| a.starts_with(t) && t.len() >= 3) && g.iter().any(|a| found(a)))
+    })
+}
+
+/// One letter wrong, missing, extra or two swapped (the word may go on:
+/// "brigtness" finds "brightness", "clok" finds "clock").
+fn close(word: &str, typed: &str) -> bool {
+    let w: Vec<char> = word.chars().collect();
+    let t: Vec<char> = typed.chars().collect();
+    // Compare with the start of the word, the typed length give or take one.
+    // A shorter piece only when it's the whole word (a letter typed extra).
+    (t.len().saturating_sub(1)..=t.len() + 1)
+        .any(|n| n <= w.len() && n > 0 && (n >= t.len() || n == w.len()) && within_one(&w[..n], &t))
+}
+
+fn within_one(a: &[char], b: &[char]) -> bool {
+    if a == b {
+        return true;
+    }
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    let (mut i, mut j, mut edits) = (0, 0, 0);
+    while i < la && j < lb {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        if la == lb {
+            // A swap of two letters counts as one.
+            if i + 1 < la && a[i] == b[j + 1] && a[i + 1] == b[j] {
+                i += 2;
+                j += 2;
+                continue;
+            }
+            i += 1;
+            j += 1;
+        } else if la > lb {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    edits + (la - i) + (lb - j) <= 1
+}
+
 /// Typed text that looks like a web address, made into a full URL.
 pub fn as_url(q: &str) -> Option<String> {
     if q.contains(char::is_whitespace) {
@@ -242,6 +317,22 @@ pub fn weather_code(code: u32) -> (&'static str, Sky) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_search() {
+        let row = "Dock size How big the dock and its icons are";
+        assert!(matches_all(row, "dock"));
+        assert!(matches_all(row, "big icons"));
+        assert!(matches_all(row, "taskbar"));
+        assert!(matches_all("Brightness slider", "brigtness"));
+        assert!(matches_all("Clock layout", "clokc"));
+        assert!(matches_all("Colour from the album", "color"));
+        assert!(!matches_all(row, "weather"));
+        assert!(!matches_all("Clock", "zzz"));
+        assert!(!matches_all("Put every widget back in the top-right corner", "colr"));
+        assert!(matches_all("Colour", "colr"));
+        assert!(matches_all("Smooth resizing", "animation"));
+    }
 
     #[test]
     fn ranking() {
