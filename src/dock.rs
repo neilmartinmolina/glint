@@ -52,6 +52,7 @@ const TIMER_CLOCK: usize = 7;
 const TIMER_STATUS: usize = 8;
 const TIMER_LAYOUT: usize = 9;
 const TIMER_MAGNIFY: usize = 10;
+const TIMER_REPAIR: usize = 11;
 /// A safety net: windows are tracked through events, but re-read them now
 /// and then in case one was missed.
 const SAFETY_REFRESH_MS: u32 = 30_000;
@@ -279,6 +280,13 @@ pub fn set_config(cfg: Config) {
         let pins = d.items.iter().filter(|i| i.pinned).map(|i| i.pin_value.to_lowercase());
         let same = d.config.as_ref().is_some_and(|old| old.same_dock(&cfg))
             && pins.eq(cfg.pinned.iter().map(|p| p.to_lowercase()));
+        // A helper pinned by an older Glint (Steam's steamwebhelper.exe):
+        // swap it for its program once this settle is over.
+        if cfg.pinned.iter().any(|p| layout::helper_owner_on_disk(&util::expand(p)).is_some()) {
+            unsafe {
+                SetTimer(Some(d.hwnd), TIMER_REPAIR, 100, None);
+            }
+        }
         d.config = Some(cfg);
         same
     })
@@ -1545,6 +1553,29 @@ fn set_pinned(item: &AppItem, pin: bool) {
     crate::save_setting("pinned", &list.join(" | "));
 }
 
+/// Replaces pinned helper programs with the program they belong to.
+fn repair_helper_pins() {
+    let Some(cfg) = with(|d| d.config.clone()).flatten() else { return };
+    let mut list: Vec<String> = Vec::new();
+    let mut changed = false;
+    for p in &cfg.pinned {
+        let v = match layout::helper_owner_on_disk(&util::expand(p)) {
+            Some(owner) => {
+                util::log(&format!("pins: {p} -> {owner}"));
+                changed = true;
+                owner
+            }
+            None => p.clone(),
+        };
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(&v)) {
+            list.push(v);
+        }
+    }
+    if changed {
+        crate::save_setting("pinned", &list.join(" | "));
+    }
+}
+
 // --- Dragging to rearrange ------------------------------------------------
 
 /// The slot a dragged app would land in (its index once dropped).
@@ -1920,6 +1951,10 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 TIMER_CHEVRON => chevron_tick(hwnd),
                 TIMER_LAYOUT => layout_tick(hwnd),
                 TIMER_MAGNIFY => magnify_tick(hwnd),
+                TIMER_REPAIR => {
+                    let _ = KillTimer(Some(hwnd), TIMER_REPAIR);
+                    repair_helper_pins();
+                }
                 TIMER_REFRESH => {
                     let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
                     refresh();

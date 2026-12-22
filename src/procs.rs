@@ -30,6 +30,25 @@ fn processes() -> Vec<(u32, String)> {
     out
 }
 
+/// Every running process as id -> (parent id, exe name lowercase).
+pub fn tree() -> std::collections::HashMap<u32, (u32, String)> {
+    let mut out = std::collections::HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                out.insert(e.th32ProcessID, (e.th32ParentProcessID, util::from_wide(&e.szExeFile).to_lowercase()));
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
 /// The process id of a running app, by exe name (any case).
 pub fn running(name: &str) -> Option<u32> {
     let name = name.to_lowercase();

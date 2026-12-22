@@ -2,6 +2,7 @@
 
 ## 0.5.10
 
+- Pinning Steam (and other apps whose window comes from a helper, like Epic's web helper) now pins the app itself, not `steamwebhelper.exe`; old helper pins are repaired automatically.
 - A bigger, roomier dock: 34 px icons with space all around them (15 px by default), more room
   side to side, bolder icons for Wi-Fi, sound, battery and the media controls, and a clock that
   stacks the time over the date. ^, the status pill and the clock sit together without

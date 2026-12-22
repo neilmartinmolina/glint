@@ -86,7 +86,7 @@ pub struct AppWindow {
 /// Every normal app window, in Windows' order (most recent first), except
 /// Glint's own.
 pub fn app_windows() -> Vec<AppWindow> {
-    let mut list = WindowList { me: std::process::id(), out: Vec::new(), paths: HashMap::new() };
+    let mut list = WindowList { me: std::process::id(), out: Vec::new(), paths: HashMap::new(), tree: None };
     unsafe {
         let _ = EnumWindows(Some(visit_list), LPARAM(&mut list as *mut WindowList as isize));
     }
@@ -97,6 +97,7 @@ struct WindowList {
     me: u32,
     out: Vec<AppWindow>,
     paths: HashMap<u32, String>,
+    tree: Option<HashMap<u32, (u32, String)>>,
 }
 
 unsafe extern "system" fn visit_list(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -116,9 +117,99 @@ unsafe extern "system" fn visit_list(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
         return true.into();
     }
-    let exe = list.paths.entry(pid).or_insert_with(|| process_path(pid).unwrap_or_default().to_lowercase()).clone();
+    let exe = match list.paths.get(&pid) {
+        Some(e) => e.clone(),
+        None => {
+            let own = process_path(pid).unwrap_or_default().to_lowercase();
+            let e = owner_path(pid, own, &mut list.tree);
+            list.paths.insert(pid, e.clone());
+            e
+        }
+    };
     list.out.push(AppWindow { hwnd, exe });
     true.into()
+}
+
+/// Helper processes that draw another program's window: Steam's main window
+/// belongs to steamwebhelper.exe, Epic's to EpicWebHelper.exe, and so on.
+pub fn is_helper(path: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or(path);
+    name.contains("helper")
+        || name.contains("webcore")
+        || matches!(name, "cefsharp.browsersubprocess.exe" | "qtwebengineprocess.exe" | "cefprocess.exe")
+}
+
+/// For a pinned helper (from before Glint followed helpers to their owner):
+/// the program named after a folder above it, like Steam\\steam.exe for
+/// Steam\\bin\\cef\\cef.win64\\steamwebhelper.exe.
+pub fn helper_owner_on_disk(path: &str) -> Option<String> {
+    if !is_helper(&path.to_lowercase()) {
+        return None;
+    }
+    let mut dir = Path::new(path).parent();
+    for _ in 0..6 {
+        let d = dir?;
+        let name = d.file_name()?.to_string_lossy().into_owned();
+        let exe = d.join(format!("{name}.exe"));
+        if exe.is_file() && !is_helper(&exe.to_string_lossy().to_lowercase()) {
+            return Some(exe.to_string_lossy().to_lowercase());
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Programs that start other apps without owning them.
+const NOT_OWNERS: &[&str] = &[
+    "explorer.exe", "svchost.exe", "services.exe", "sihost.exe", "runtimebroker.exe", "cmd.exe", "conhost.exe",
+    "powershell.exe", "pwsh.exe", "wininit.exe", "winlogon.exe", "userinit.exe", "taskhostw.exe", "dllhost.exe",
+    "windowsterminal.exe", "openconsole.exe", "glint.exe",
+];
+
+/// The program a window really belongs to: for a helper process, the program
+/// that started it (walking up through nested helpers), so pinning Steam's
+/// window pins steam.exe. Anything else is its own owner.
+fn owner_path(pid: u32, path: String, tree: &mut Option<HashMap<u32, (u32, String)>>) -> String {
+    if !is_helper(&path) {
+        return path;
+    }
+    let tree = tree.get_or_insert_with(crate::procs::tree);
+    let mut cur = pid;
+    for _ in 0..6 {
+        let Some(&(parent, _)) = tree.get(&cur) else { break };
+        if parent == 0 || parent == cur {
+            break;
+        }
+        let Some((_, pname)) = tree.get(&parent) else { break };
+        if NOT_OWNERS.contains(&pname.as_str()) {
+            break;
+        }
+        // A reused id would belong to a newer process: the real parent is older.
+        if !(started(parent) <= started(cur)) {
+            break;
+        }
+        let Some(ppath) = process_path(parent) else { break };
+        let ppath = ppath.to_lowercase();
+        if is_helper(&ppath) {
+            cur = parent;
+            continue;
+        }
+        return ppath;
+    }
+    path
+}
+
+/// When a process started (100 ns ticks), or u64::MAX if unknown.
+fn started(pid: u32) -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return u64::MAX };
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(h);
+        if ok { ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64 } else { u64::MAX }
+    }
 }
 
 pub fn process_path(pid: u32) -> Option<String> {
