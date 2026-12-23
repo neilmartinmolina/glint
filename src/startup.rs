@@ -89,7 +89,13 @@ pub fn list() -> Vec<Entry> {
                 continue;
             }
             let enabled = approved_state(root, approved, &value);
-            let name = exe.as_deref().and_then(crate::dock::file_description).unwrap_or_else(|| value.clone());
+            // Updaters and launchers name themselves "Update": the entry's own
+            // name says which app it is (Discord starts through Update.exe).
+            let generic = exe.as_deref().and_then(|e| Path::new(e).file_stem()).is_some_and(|st| {
+                let st = st.to_string_lossy();
+                ["update", "updater", "launcher", "helper", "run", "start"].contains(&st.as_ref())
+            });
+            let name = if generic { None } else { exe.as_deref().and_then(crate::dock::file_description) }.unwrap_or_else(|| value.clone());
             out.push(Entry { id: format!("{}:{value}", tag(place)), name, command, exe, enabled, changeable: place == Place::UserRun, place, value });
         }
     }

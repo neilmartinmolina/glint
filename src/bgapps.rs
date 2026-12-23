@@ -83,6 +83,8 @@ fn is_windows_part(path: &str) -> bool {
         || path.contains(r"\windowsapps\microsoft.windows")
         || path.contains(r"\windows defender\")
         || path.contains(r"\microsoft\edgewebview\")
+        || path.contains(r"\windowsapps\microsoft.desktopappinstaller")
+        || path.contains(r"\microsoft gameinput\")
 }
 
 /// Programs running in this session with no window showing, biggest first.
