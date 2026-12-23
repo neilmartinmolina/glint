@@ -62,6 +62,12 @@ until a newer one arrives or you choose Try again in Settings › About.
   tray icons come to Glint's dock (they're passed on to Windows too, so nothing is lost on quit). Ctrl+Alt+B switches between Glint's dock
   and the Windows taskbar. Quitting Glint always gives the Windows taskbar back.
 
+- **Startup apps (Settings › Startup):** Windows' startup list with On / Later / Off per app.
+  "Later" means Glint opens the app itself a little after sign-in (Settings sets how long), one at
+  a time, instead of Windows starting everything at once.
+- **Background apps (Settings › Background apps):** programs running with no window and the memory
+  they use. End one now, or mark it "End when unused" to have Glint close it after it has gone a
+  while without a window. Nothing is ended unless you chose it.
 - **Arrange (Ctrl+Alt+A):** opens Pane and Dungaw and places them side by side (or one of them full
   screen, per Settings › Windows).
 - **Search box (Ctrl+Space):** type to find:

@@ -24,6 +24,7 @@ mod identity;
 mod keys;
 mod layout;
 mod media;
+mod bgapps;
 mod menu;
 mod mixer;
 mod net;
@@ -36,6 +37,7 @@ mod quick;
 mod prompt;
 mod recents;
 mod search;
+mod startup;
 mod setup;
 mod status;
 mod sysicons;
@@ -91,6 +93,8 @@ const TIMER_GREET: usize = 14;
 const TIMER_PROMPT: usize = 15;
 /// Logs Glint's memory and CPU: each minute for the first 10, then hourly.
 const TIMER_PERF: usize = 16;
+/// Ends background apps marked "End when unused" (every 5 minutes).
+const TIMER_BG: usize = 17;
 
 pub(crate) const MAIN_CLASS: PCWSTR = w!("GlintMain");
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -459,6 +463,8 @@ fn main() {
             procs::close(&config.close_on_start);
         }
         util::log(&format!("dungaw: {:?}, pane: {:?}", config.dungaw, config.pane));
+        // Startup apps set to "Later": Glint opens them now, a while after it started.
+        startup::start_later(config.startup_later.clone(), config.startup_delay.max(0) as u32);
         panels::open_on_start();
         // Updates: the first look 20 seconds in, then every half hour (it
         // only goes to GitHub once per morning and once per evening).
@@ -472,6 +478,7 @@ fn main() {
         guard::watch_ui();
         util::trim_memory();
         SetTimer(Some(hwnd), TIMER_PERF, 60_000, None);
+        SetTimer(Some(hwnd), TIMER_BG, 5 * 60_000, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1056,6 +1063,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER => {
             match wp.0 {
                 TIMER_WAIT => wait_tick(),
+                TIMER_BG => {
+                    let c = cfg();
+                    if !c.bg_end_unused.is_empty() {
+                        // Scanning reads every process: off the UI thread.
+                        let (list, min) = (c.bg_end_unused.clone(), c.bg_idle_minutes);
+                        std::thread::spawn(move || bgapps::end_unused(&list, min));
+                    }
+                }
                 TIMER_PERF => {
                     static ROUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     let n = ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

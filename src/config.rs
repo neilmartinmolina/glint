@@ -52,6 +52,13 @@ pub struct Config {
     pub pinned: Vec<String>,
     /// Programs or app ids never shown in the dock (lowercase).
     pub dock_hidden: Vec<String>,
+    /// Startup apps Glint starts itself, a while after sign-in (ids from startup.rs).
+    pub startup_later: Vec<String>,
+    /// Seconds after Glint starts before the first of them.
+    pub startup_delay: i32,
+    /// Background programs ended once unused for `bg_idle_minutes` (file names, lowercase).
+    pub bg_end_unused: Vec<String>,
+    pub bg_idle_minutes: i32,
     /// A tap of the Windows key opens Glint's start menu (with takeover on).
     pub windows_key_glint: bool,
     /// The dock's size: 0.85 (small), 1.0 (medium) or 1.25 (large).
@@ -135,6 +142,15 @@ pinned = dungaw | pane
 # (updater.exe), its path, or an app id. Right-click an app in the dock and
 # choose "Don't show in dock" to add one.
 dock_hidden =
+
+# Startup apps Glint starts itself, startup_delay seconds after it starts and
+# a few seconds apart (Settings › Startup, "Later"). Windows doesn't start them.
+startup_later =
+startup_delay = 20
+# Background programs Glint ends once they've had no window for
+# bg_idle_minutes (Settings › Background apps, "End when unused").
+bg_end_unused =
+bg_idle_minutes = 30
 # What a tap of the Windows key opens while Glint's dock is on: glint (its
 # start menu) or windows (Windows' Start). Win+E, Win+L etc. always work.
 windows_key = glint
@@ -378,6 +394,16 @@ pub fn set(c: &mut Config, key: &str, value: &str) -> Option<bool> {
             c.pinned = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
             true
         }
+        "startup_later" => {
+            c.startup_later = value.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+            true
+        }
+        "startup_delay" => value.trim().parse::<i32>().ok().map(|v| c.startup_delay = v.clamp(0, 300)).is_some(),
+        "bg_end_unused" => {
+            c.bg_end_unused = value.split('|').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).collect();
+            true
+        }
+        "bg_idle_minutes" => value.trim().parse::<i32>().ok().map(|v| c.bg_idle_minutes = v.clamp(5, 240)).is_some(),
         "dock_hidden" => {
             c.dock_hidden = value.split('|').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).collect();
             true
@@ -467,6 +493,10 @@ fn parse_defaults() -> Config {
         takeover: true,
         pinned: vec!["dungaw".into(), "pane".into()],
         dock_hidden: Vec::new(),
+        startup_later: Vec::new(),
+        startup_delay: 20,
+        bg_end_unused: Vec::new(),
+        bg_idle_minutes: 30,
         windows_key_glint: true,
         dock_size: 1.0,
         dock_autohide: true,

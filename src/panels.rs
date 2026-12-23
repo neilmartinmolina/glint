@@ -38,6 +38,7 @@ const WHATS_NEW: &[&str] = &[
     "Rearranging dock icons is instant: the new order shows the moment you let go.",
     "New icons throughout (Phosphor), and Glint does next to nothing while nothing changes.",
     "Scroll over an open app to change just its volume, right-click it for its recent files, and pick your speakers in quick settings. Settings has a search box.",
+    "New in Settings: Startup (On, Later or Off for each app that starts with Windows) and Background apps (see what's running with no window, and end it now or when unused).",
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
@@ -55,6 +56,8 @@ const HEADER_H: f32 = 112.0;
 /// A toggle's slide, in milliseconds.
 const TOGGLE_MS: f32 = 140.0;
 const TIMER_ANIM: usize = 1;
+/// Re-reads the background apps while that section is open.
+const TIMER_LIVE: usize = 2;
 
 /// Each section's icon and one line on what's in it.
 const SECTION_INFO: &[(&str, &str)] = &[
@@ -67,6 +70,8 @@ const SECTION_INFO: &[(&str, &str)] = &[
     (glyphs::FOLDERS, "Where Glint finds Pane and Dungaw"),
     (glyphs::MAGNIFYING_GLASS, "The start menu's search"),
     (glyphs::KEYBOARD, "Keys that work anywhere"),
+    (glyphs::POWER, "What starts when you sign in, and when"),
+    (glyphs::CPU, "Programs running with no window, and closing them"),
     (glyphs::ARROWS_CLOCKWISE, "Keeping Glint up to date"),
     (glyphs::INFO, "Glint, its files and its log"),
 ];
@@ -78,7 +83,11 @@ pub enum Mode {
     WhatsNew,
 }
 
-const SECTIONS: &[&str] = &["General", "Dock", "Dock look", "Widgets", "Weather", "Windows", "Apps", "Search", "Shortcuts", "Updates", "About"];
+const SECTIONS: &[&str] =
+    &["General", "Dock", "Dock look", "Widgets", "Weather", "Windows", "Apps", "Search", "Shortcuts", "Startup", "Background apps", "Updates", "About"];
+/// Sections with live lists, by index.
+const STARTUP: usize = 9;
+const BACKGROUND: usize = 10;
 
 #[derive(Clone, Debug)]
 enum Control {
@@ -111,12 +120,16 @@ enum Action {
     InstallUpdate,
     Install,
     ClearRecents,
+    WindowsStartup,
+    RefreshBackground,
     RetryNewer,
 }
 
 #[derive(Clone, Debug)]
 struct Row {
     key: &'static str,
+    /// For rows of a live list ("startup", "bgapp"): which entry.
+    id: String,
     label: String,
     desc: String,
     control: Control,
@@ -124,11 +137,90 @@ struct Row {
 }
 
 fn row(key: &'static str, label: &str, desc: &str, control: Control) -> Row {
-    Row { key, label: label.into(), desc: desc.into(), control, action: None }
+    Row { key, id: String::new(), label: label.into(), desc: desc.into(), control, action: None }
 }
 
 fn button(label: &str, desc: &str, text: &'static str, action: Action) -> Row {
-    Row { key: "", label: label.into(), desc: desc.into(), control: Control::Button(text), action: Some(action) }
+    Row { key: "", id: String::new(), label: label.into(), desc: desc.into(), control: Control::Button(text), action: Some(action) }
+}
+
+/// Settings › Startup: Windows' startup list with On / Later / Off.
+fn startup_rows(c: &Config) -> Vec<Row> {
+    let mut v = vec![row(
+        "startup_delay",
+        "Start \u{201C}Later\u{201D} apps after",
+        "Glint opens them this long after it starts, one at a time, so sign-in stays quick",
+        Control::Slider { min: 0, max: 120, value: c.startup_delay, unit: " s" },
+    )];
+    for e in crate::startup::cached() {
+        if e.changeable {
+            let state = e.state(&c.startup_later);
+            let desc = match state {
+                "on" => "Windows starts it when you sign in",
+                "later" => "Glint starts it after sign-in",
+                _ => "Doesn't start by itself",
+            };
+            v.push(Row {
+                key: "startup",
+                id: e.id.clone(),
+                label: e.name.clone(),
+                desc: desc.into(),
+                control: Control::Choice(opts(&[("On", "on"), ("Later", "later"), ("Off", "off")]), state.into()),
+                action: None,
+            });
+        } else {
+            let desc = format!(
+                "{} for everyone on this PC \u{00B7} changing it needs an administrator",
+                if e.enabled { "Starts" } else { "Doesn't start" }
+            );
+            v.push(Row { key: "", id: e.id.clone(), label: e.name.clone(), desc, control: Control::Button("Change in Windows"), action: Some(Action::WindowsStartup) });
+        }
+    }
+    v.push(button("Store apps", "Apps from the Microsoft Store are switched on and off in Windows settings", "Open", Action::WindowsStartup));
+    v
+}
+
+/// Settings › Background apps: what's running with no window.
+fn background_rows(c: &Config) -> Vec<Row> {
+    let apps = crate::bgapps::cached();
+    let total: u64 = apps.iter().map(|a| a.memory).sum();
+    let mut v = vec![
+        Row {
+            key: "",
+            id: String::new(),
+            label: match apps.len() {
+                0 => "Nothing is running in the background".into(),
+                1 => "1 program running with no window".into(),
+                n => format!("{n} programs running with no window"),
+            },
+            desc: format!("Using {} of memory. Glint never closes anything you haven't chosen here.", crate::bgapps::size_text(total)),
+            control: Control::Button("Refresh"),
+            action: Some(Action::RefreshBackground),
+        },
+        row(
+            "bg_idle_minutes",
+            "\u{201C}End when unused\u{201D} after",
+            "How long those programs may go without a window before Glint closes them",
+            Control::Slider { min: 5, max: 240, value: c.bg_idle_minutes, unit: " min" },
+        ),
+    ];
+    for a in apps {
+        let unused = match a.unused_min {
+            0 => "had a window just now".to_string(),
+            m if m < 60 => format!("no window for {m} min"),
+            m => format!("no window for {} h {} min", m / 60, m % 60),
+        };
+        let marked = c.bg_end_unused.iter().any(|f| *f == a.file);
+        v.push(Row {
+            key: "bgapp",
+            id: a.file.clone(),
+            label: a.name.clone(),
+            desc: format!("{} \u{00B7} {unused}", crate::bgapps::size_text(a.memory)),
+            control: Control::Choice(opts(&[("Leave", "leave"), ("End when unused", "auto"), ("End now", "end")]), if marked { "auto" } else { "leave" }.into()),
+            action: None,
+        });
+    }
+    v
 }
 
 fn opts(list: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -306,7 +398,9 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                 Control::Info,
             ),
         ],
-        9 => {
+        STARTUP => startup_rows(c),
+        BACKGROUND => background_rows(c),
+        11 => {
             use crate::updater::State;
             let last = crate::updater::last_checked().map(|t| format!(" \u{00B7} last checked {t}")).unwrap_or_default();
             let (label, desc, button, action) = match crate::updater::state() {
@@ -324,7 +418,7 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
                     "Every morning and evening; new versions download by themselves, then Glint asks when to install",
                     Control::Toggle(c.check_updates),
                 ),
-                Row { key: "", label, desc, control: Control::Button(button), action: Some(action) },
+                Row { key: "", id: String::new(), label, desc, control: Control::Button(button), action: Some(action) },
             ]
         }
         _ => vec![
@@ -484,6 +578,8 @@ struct Panel {
 
 /// Posted by the text box: wparam 1 = save, 0 = cancel.
 const WM_EDIT_DONE: u32 = WM_APP + 30;
+/// A live list was re-read on a worker thread.
+const WM_LIVE_DONE: u32 = WM_APP + 32;
 /// Paint found the search box missing or out of place.
 const WM_PLACE_SEARCH: u32 = WM_APP + 31;
 /// The search box's id (WM_COMMAND tells it apart from row text boxes).
@@ -842,8 +938,8 @@ fn row_rect(l: &Layout, i: usize) -> RECT {
 /// The sidebar's section items.
 fn section_rect(l: &Layout, i: usize) -> RECT {
     let px = |v: f32| (v * l.scale).round() as i32;
-    let top = px(124.0) + i as i32 * px(40.0);
-    RECT { left: px(12.0), top, right: px(SIDEBAR_W - 12.0), bottom: top + px(36.0) }
+    let top = px(124.0) + i as i32 * px(36.0);
+    RECT { left: px(12.0), top, right: px(SIDEBAR_W - 12.0), bottom: top + px(33.0) }
 }
 
 /// The control's own rectangle(s) on the right of a row.
@@ -994,6 +1090,13 @@ fn do_action(a: Action) {
         Action::Arrange => crate::run(Act::Arrange),
         Action::ResetDock => save("pinned", "dungaw | pane"),
         Action::ShowHidden => save("dock_hidden", ""),
+        Action::WindowsStartup => {
+            util::shell_open("ms-settings:startupapps");
+        }
+        Action::RefreshBackground => {
+            crate::bgapps::refresh();
+            repaint();
+        }
         Action::WhatsNew => open(Mode::WhatsNew),
         Action::Tour => open(Mode::Welcome),
         Action::SettingsFile => {
@@ -1050,6 +1153,19 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
                     }
                 }
             }
+            match i {
+                STARTUP => crate::startup::refresh(),
+                BACKGROUND => crate::bgapps::refresh(),
+                _ => {}
+            }
+            unsafe {
+                // The background list stays live while it's showing.
+                if i == BACKGROUND {
+                    SetTimer(Some(hwnd), TIMER_LIVE, 4000, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_LIVE);
+                }
+            }
             with(|p| {
                 p.section = i;
                 p.capture = None;
@@ -1096,7 +1212,11 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
         Hit::Option(i, o) => {
             if let Some(Control::Choice(options, _)) = rows.get(i).map(|r| &r.control) {
                 if let Some((_, value)) = options.get(o) {
-                    save(rows[i].key, value);
+                    match rows[i].key {
+                        "startup" => crate::startup::choose(&rows[i].id, value),
+                        "bgapp" => crate::bgapps::choose(&rows[i].id, value),
+                        key => save(key, value),
+                    }
                 }
             }
         }
@@ -1405,6 +1525,25 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             anim_tick(hwnd);
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == TIMER_LIVE => {
+            // Scanned on a worker, then repainted here.
+            static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !BUSY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let h = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    crate::bgapps::refresh();
+                    BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let _ = PostMessageW(Some(HWND(h as *mut _)), WM_LIVE_DONE, WPARAM(0), LPARAM(0));
+                });
+            }
+            LRESULT(0)
+        }
+        WM_LIVE_DONE => {
+            if with(|p| p.section == BACKGROUND && p.query.is_empty()).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
             // A bigger window may need less scrolling.
             let c = crate::cfg();
@@ -1422,7 +1561,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let mm = &mut *(lp.0 as *mut MINMAXINFO);
             let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             // Tall enough for every section in the sidebar (plus the title bar).
-            let sidebar = 124.0 + SECTIONS.len() as f32 * 40.0 + 20.0 + 40.0;
+            let sidebar = 124.0 + SECTIONS.len() as f32 * 36.0 + 20.0 + 40.0;
             mm.ptMinTrackSize = POINT { x: (780.0 * s) as i32, y: (sidebar * s) as i32 };
             LRESULT(0)
         }

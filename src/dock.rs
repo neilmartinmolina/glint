@@ -695,7 +695,7 @@ fn display_name(target: &str, cache: &mut HashMap<String, String>) -> String {
 }
 
 /// An exe's own name for itself ("Google Chrome" for chrome.exe).
-fn file_description(path: &str) -> Option<String> {
+pub fn file_description(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     if !path.to_lowercase().ends_with(".exe") {
         return None;
@@ -823,6 +823,7 @@ pub fn refresh() {
 
     let mut items = pinned_items(&cfg, &mut names);
     let mut running: Vec<AppItem> = Vec::new();
+    crate::bgapps::note_windows(windows.iter().map(|w| w.exe.as_str()));
     for w in windows {
         let aumid = ids.entry(w.hwnd.0 as isize).or_insert_with(|| icons::window_app_id(w.hwnd).map(|a| a.to_lowercase())).clone();
         let frame_host = w.exe.ends_with("applicationframehost.exe");

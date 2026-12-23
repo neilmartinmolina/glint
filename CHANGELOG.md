@@ -2,6 +2,8 @@
 
 ## 0.5.10
 
+- Settings › Startup: everything that starts when you sign in, with On / Later / Off. Switching works the way Task Manager does (nothing is deleted, and both always agree). "Later" is Glint's own: Windows doesn't start the app, Glint does, a little after sign-in and one app at a time, so the desktop comes up faster. Apps installed for every user need an administrator, so their button opens Windows' startup page.
+- Settings › Background apps: programs running with no window, each with the helpers it started and the memory they use. "End now" closes one (its windows are asked to close first; only what's left a few seconds later is ended). "End when unused" closes it once it has gone the chosen number of minutes without a window. Glint never ends anything you haven't chosen, and never lists Windows' own processes or security software.
 - Apps in the dock are matched the way the Windows taskbar does: a window that names its app (Chrome and Edge web apps, Store apps) gets its own icon, names come from the Start menu, and apps that move to a new version folder on every update (Discord-style) stay pinned. Right-click an open app and choose "Don't show in dock" to keep it out (Settings › Dock › Hidden apps brings it back).
 - Scroll over an open app in the dock to change only that app's volume.
 - Right-click an app for its recent files, like a taskbar jump list.
