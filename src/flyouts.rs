@@ -46,6 +46,8 @@ enum Hit {
     Refresh,
 }
 
+/// The Wi-Fi worker finished (fresh network list).
+const WM_FLY_WIFI: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 46;
 const TIMER_TICK: usize = 1;
 const TIMER_RESCAN: usize = 2;
 
@@ -199,7 +201,7 @@ fn open(kind: Kind, anchor: (i32, i32), from_quick: bool) {
     };
     load(kind);
     if kind == Kind::Network {
-        wifi::scan();
+        wifi::request(wifi::Job::Scan, (hwnd, WM_FLY_WIFI));
         unsafe {
             SetTimer(Some(hwnd), TIMER_RESCAN, 2500, None);
         }
@@ -231,9 +233,10 @@ pub fn hide() {
 fn load(kind: Kind) {
     match kind {
         Kind::Network => {
-            let has_wifi = wifi::available();
-            let current = if has_wifi { wifi::current() } else { None };
-            let mut nets = if has_wifi { wifi::networks() } else { Vec::new() };
+            // What the Wi-Fi worker last saw: reading never waits on Windows.
+            let has_wifi = wifi::has_wifi_cached();
+            let mut nets = if has_wifi { wifi::cached() } else { Vec::new() };
+            let current = nets.iter().find(|n| n.connected).map(|n| (n.ssid.clone(), n.signal));
             nets.truncate(MAX_NETS);
             with(|f| {
                 f.has_wifi = has_wifi;
@@ -485,12 +488,8 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             }
             match &net.profile {
                 Some(p) => {
-                    let msg = if wifi::connect(p) {
-                        format!("Connecting to {}\u{2026}", net.ssid)
-                    } else {
-                        format!("Couldn't connect to {}", net.ssid)
-                    };
-                    with(|f| f.message = Some(msg));
+                    wifi::request(wifi::Job::Connect { ssid: net.ssid.clone(), profile: p.clone() }, (hwnd, WM_FLY_WIFI));
+                    with(|f| f.message = Some(format!("Connecting to {}\u{2026}", net.ssid)));
                     unsafe {
                         SetTimer(Some(hwnd), TIMER_RESCAN, 3000, None);
                     }
@@ -503,8 +502,9 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             }
         }
         Hit::Disconnect => {
-            wifi::disconnect();
-            with(|f| f.message = Some("Disconnected".into()));
+            let ssid = with(|f| f.current.as_ref().map(|c| c.0.clone())).flatten().unwrap_or_default();
+            wifi::request(wifi::Job::Disconnect { ssid }, (hwnd, WM_FLY_WIFI));
+            with(|f| f.message = Some("Disconnecting\u{2026}".into()));
             unsafe {
                 SetTimer(Some(hwnd), TIMER_RESCAN, 1500, None);
             }
@@ -530,7 +530,7 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             return;
         }
         Hit::Refresh => {
-            wifi::scan();
+            wifi::request(wifi::Job::Scan, (hwnd, WM_FLY_WIFI));
             with(|f| f.message = Some("Looking for networks\u{2026}".into()));
             unsafe {
                 SetTimer(Some(hwnd), TIMER_RESCAN, 2500, None);
@@ -620,6 +620,21 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
+        WM_FLY_WIFI => {
+            // The Wi-Fi worker has a fresh list (and maybe a note).
+            if with(|f| f.kind == Kind::Network).unwrap_or(false) {
+                let before = with(|f| f.networks.len()).unwrap_or(0);
+                load(Kind::Network);
+                if let Some(n) = wifi::take_note() {
+                    with(|f| f.message = Some(n));
+                }
+                if with(|f| f.networks.len()).unwrap_or(0) != before {
+                    resize(hwnd);
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             if wp.0 as u16 == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 {
                 hide();
@@ -629,9 +644,8 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_TIMER => {
             if wp.0 == TIMER_RESCAN {
                 let _ = KillTimer(Some(hwnd), TIMER_RESCAN);
-                load(Kind::Network);
+                wifi::request(wifi::Job::List, (hwnd, WM_FLY_WIFI));
                 with(|f| f.message = None);
-                resize(hwnd);
             } else if with(|f| f.kind == Kind::Network).unwrap_or(false) {
                 // Keep the signal live: the current network every second,
                 // the whole list every few.
@@ -640,23 +654,9 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     f.ticks
                 })
                 .unwrap_or(0);
-                if ticks % 4 == 0 {
-                    let before = with(|f| f.networks.len()).unwrap_or(0);
-                    load(Kind::Network);
-                    if with(|f| f.networks.len()).unwrap_or(0) != before {
-                        resize(hwnd);
-                    }
-                } else {
-                    let now = wifi::current();
-                    with(|f| {
-                        if let (Some((ssid, q)), Some(n)) = (&now, f.networks.iter_mut().find(|n| n.connected)) {
-                            if &n.ssid == ssid {
-                                n.signal = *q;
-                            }
-                        }
-                        f.current = now;
-                    });
-                }
+                // The worker re-reads the list (signal included) every second.
+                let _ = ticks;
+                wifi::request(wifi::Job::List, (hwnd, WM_FLY_WIFI));
             }
             // The clock, volume and battery change on their own.
             let _ = InvalidateRect(Some(hwnd), None, false);

@@ -453,9 +453,10 @@ pub fn set_enabled(on: bool) {
             SetTimer(Some(hwnd), TIMER_CLOCK, ms_to_next_minute(), None);
             refresh();
         } else {
-            for t in [TIMER_SLOW, TIMER_ANIM, TIMER_PEEK, TIMER_ZOOM, TIMER_CLOCK] {
+            for t in [TIMER_SLOW, TIMER_PEEK, TIMER_ZOOM, TIMER_CLOCK] {
                 let _ = KillTimer(Some(hwnd), t);
             }
+            crate::frames::stop_all(hwnd);
             with(|d| d.anim = None);
             let _ = ShowWindow(hwnd, SW_HIDE);
             hide_label();
@@ -523,9 +524,7 @@ fn turn_chevron(hwnd: HWND) {
     })
     .unwrap_or(false);
     if start {
-        unsafe {
-            SetTimer(Some(hwnd), TIMER_CHEVRON, 15, None);
-        }
+        crate::frames::start(hwnd, TIMER_CHEVRON);
     }
 }
 
@@ -545,7 +544,7 @@ fn chevron_tick(hwnd: HWND) {
     .unwrap_or(true);
     unsafe {
         if done {
-            let _ = KillTimer(Some(hwnd), TIMER_CHEVRON);
+            crate::frames::stop(hwnd, TIMER_CHEVRON);
         }
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -656,12 +655,58 @@ unsafe extern "system" fn on_win_event(
     if event != EVENT_SYSTEM_FOREGROUND && GetAncestor(hwnd, GA_ROOT) != hwnd {
         return;
     }
+    // Tooltips, menus and other apps' popups show and hide all the time and
+    // never change the dock: only a window the dock lists, or one that could
+    // become a dock window, is worth a refresh.
+    if !worth_refresh(event, hwnd) {
+        if event == EVENT_SYSTEM_FOREGROUND {
+            // Focus moved between listed windows: just light up the new one.
+            repaint();
+        }
+        return;
+    }
     if let Some((h, on)) = with(|d| (d.hwnd, d.enabled)) {
         if on {
             // Coalesce bursts of events into one refresh.
             SetTimer(Some(h), TIMER_REFRESH, 80, None);
         }
     }
+}
+
+thread_local! {
+    /// The windows the last refresh listed (as numbers), to tell which
+    /// events concern the dock.
+    static LISTED: RefCell<std::collections::HashSet<isize>> = RefCell::new(std::collections::HashSet::new());
+}
+
+/// Whether a window event could change what the dock shows.
+unsafe fn worth_refresh(event: u32, hwnd: HWND) -> bool {
+    let listed = LISTED.with(|l| l.borrow().contains(&(hwnd.0 as isize)));
+    if listed {
+        // Something the dock shows closed, hid, minimized or came back. On
+        // focus it's already listed: a repaint is enough.
+        return event != EVENT_SYSTEM_FOREGROUND;
+    }
+    match event {
+        // Gone or hidden, and the dock never showed it: nothing changes.
+        EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => false,
+        // Showing up or taking focus: only if it looks like an app window.
+        _ => looks_like_app_window(hwnd),
+    }
+}
+
+/// A cheap first look (the full rules are in `layout::app_windows`): a
+/// visible top-level window that isn't a tool window, or says it's an app.
+unsafe fn looks_like_app_window(hwnd: HWND) -> bool {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return false;
+    }
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if ex & WS_EX_APPWINDOW.0 != 0 {
+        return true;
+    }
+    let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+    ex & WS_EX_TOOLWINDOW.0 == 0 && !owned
 }
 
 // --- Building the item list ----------------------------------------------
@@ -820,6 +865,7 @@ pub fn refresh() {
     }
     let windows = layout::app_windows();
     ids.retain(|h, _| windows.iter().any(|w| w.hwnd.0 as isize == *h));
+    LISTED.with(|l| *l.borrow_mut() = windows.iter().map(|w| w.hwnd.0 as isize).collect());
 
     let mut items = pinned_items(&cfg, &mut names);
     let mut running: Vec<AppItem> = Vec::new();
@@ -1095,7 +1141,7 @@ fn place(hwnd: HWND) {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, current, width, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if !moving_there {
                 with(|d| d.anim = Some(Anim { from: current, to: target, start: Instant::now() }));
-                SetTimer(Some(hwnd), TIMER_ANIM, 15, None);
+                crate::frames::start(hwnd, TIMER_ANIM);
             }
         }
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1105,9 +1151,7 @@ fn place(hwnd: HWND) {
 /// One frame of the slide (ease-out).
 fn animate(hwnd: HWND) {
     let Some(anim) = with(|d| d.anim).flatten() else {
-        unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-        }
+        crate::frames::stop(hwnd, TIMER_ANIM);
         return;
     };
     let t = (anim.start.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
@@ -1118,7 +1162,7 @@ fn animate(hwnd: HWND) {
         let _ = GetWindowRect(hwnd, &mut r);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
         if t >= 1.0 {
-            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+            crate::frames::stop(hwnd, TIMER_ANIM);
             with(|d| d.anim = None);
             if anim.to > anim.from {
                 // Slid out: hide for real.
@@ -1270,9 +1314,7 @@ fn begin_layout_anim(d: &mut Dock, from_width: i32, from: HashMap<String, i32>) 
     let moved = g.width != from_width || d.items.iter().zip(&g.apps).any(|(it, r)| from.get(&it.key) != Some(&r.left));
     if moved {
         d.layout_anim = Some(LayoutAnim { start: Instant::now(), from_width, from });
-        unsafe {
-            SetTimer(Some(d.hwnd), TIMER_LAYOUT, 15, None);
-        }
+        crate::frames::start(d.hwnd, TIMER_LAYOUT);
     }
     moved
 }
@@ -1282,9 +1324,7 @@ fn layout_tick(hwnd: HWND) {
     let done = with(|d| d.layout_anim.as_ref().is_none_or(|a| a.t() >= 1.0)).unwrap_or(true);
     if done {
         with(|d| d.layout_anim = None);
-        unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_LAYOUT);
-        }
+        crate::frames::stop(hwnd, TIMER_LAYOUT);
     }
     place(hwnd);
 }
@@ -1321,7 +1361,7 @@ fn magnify_tick(hwnd: HWND) {
     .unwrap_or(true);
     unsafe {
         if done {
-            let _ = KillTimer(Some(hwnd), TIMER_MAGNIFY);
+            crate::frames::stop(hwnd, TIMER_MAGNIFY);
         }
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -1369,6 +1409,11 @@ fn pill_slots(pill: &RECT, scale: f32, n: usize) -> Vec<RECT> {
 }
 
 // --- Clicks --------------------------------------------------------------
+
+/// The parts of the dock that act on mouse press instead of release.
+fn opens_on_press(spot: Spot) -> bool {
+    matches!(spot, Spot::Start | Spot::Tray | Spot::Status(_) | Spot::Clock)
+}
 
 fn click(spot: Spot) {
     match spot {
@@ -1564,6 +1609,31 @@ const M_START_SETTINGS: u32 = 10;
 const M_START_WINDOWS: u32 = 11;
 const M_START_TAKEOVER: u32 = 12;
 const M_START_QUIT: u32 = 13;
+// The start button's Windows tools (like Win+X), the power submenu, the
+// clock's menu, and an app's windows.
+const M_TASKMGR: u32 = 20;
+const M_TERMINAL: u32 = 21;
+const M_WIN_SETTINGS: u32 = 22;
+const M_DEVICES: u32 = 23;
+const M_DISKS: u32 = 24;
+const M_RUN: u32 = 25;
+const M_FILES: u32 = 26;
+const M_DESKTOP: u32 = 27;
+const M_EVENTS: u32 = 28;
+const M_LOCK: u32 = 30;
+const M_SIGN_OUT: u32 = 31;
+const M_SLEEP: u32 = 32;
+const M_RESTART: u32 = 33;
+const M_SHUT_DOWN: u32 = 34;
+const M_DATE_TIME: u32 = 40;
+const M_NOTIFICATIONS: u32 = 41;
+const M_QUICK: u32 = 42;
+const M_CALENDAR: u32 = 43;
+const M_CLOCK_TIME: u32 = 44;
+const M_CLOCK_DATE: u32 = 45;
+const M_CLOCK_LINE: u32 = 46;
+const M_NOTIFY_SETTINGS: u32 = 47;
+const M_WINDOW: u32 = 200;
 
 fn context_menu(spot: Spot) {
     use crate::menu::Item;
@@ -1575,26 +1645,98 @@ fn context_menu(spot: Spot) {
     let mut recent_files: Vec<(String, std::path::PathBuf)> = Vec::new();
     match spot {
         Spot::Start => {
-            items.push(Item::action(M_START_WINDOWS, "Windows Start menu"));
-            items.push(Item::action(M_START_SETTINGS, "Glint settings"));
-            items.push(Item::action(M_START_TAKEOVER, "Use the Windows taskbar"));
+            // Windows' own tools, like its Win+X menu.
+            items.push(Item::action(M_TASKMGR, "Task Manager"));
+            items.push(Item::action(M_TERMINAL, "Terminal"));
+            items.push(Item::action(M_WIN_SETTINGS, "Settings"));
+            items.push(Item::action(M_FILES, "File Explorer"));
+            items.push(Item::submenu(
+                "System tools",
+                vec![
+                    Item::action(M_DEVICES, "Device Manager"),
+                    Item::action(M_DISKS, "Disk Management"),
+                    Item::action(M_EVENTS, "Event Viewer"),
+                ],
+            ));
+            items.push(Item::action(M_RUN, "Run"));
             items.push(Item::Separator);
-            items.push(Item::action(M_START_QUIT, "Quit Glint"));
+            items.push(Item::submenu(
+                "Shut down or sign out",
+                vec![
+                    Item::action(M_LOCK, "Lock"),
+                    Item::action(M_SIGN_OUT, "Sign out"),
+                    Item::Separator,
+                    Item::action(M_SLEEP, "Sleep"),
+                    Item::action(M_RESTART, "Restart"),
+                    Item::action(M_SHUT_DOWN, "Shut down"),
+                ],
+            ));
+            items.push(Item::action(M_DESKTOP, "Desktop"));
+            items.push(Item::Separator);
+            items.push(Item::submenu(
+                "Glint",
+                vec![
+                    Item::action(M_START_SETTINGS, "Glint settings"),
+                    Item::action(M_START_WINDOWS, "Windows Start menu"),
+                    Item::action(M_START_TAKEOVER, "Use the Windows taskbar"),
+                    Item::Separator,
+                    Item::action(M_START_QUIT, "Quit Glint"),
+                ],
+            ));
+        }
+        Spot::Clock => {
+            let layout = with(|d| d.config.as_ref().map(|c| c.clock_layout)).flatten();
+            let check = |id: u32, label: &str, on: bool| Item::Action { id, label: label.into(), shortcut: None, checked: on };
+            items.push(Item::action(M_CALENDAR, "Calendar"));
+            items.push(Item::action(M_NOTIFICATIONS, "Notification centre"));
+            items.push(Item::action(M_QUICK, "Quick settings"));
+            items.push(Item::Separator);
+            items.push(Item::submenu(
+                "Clock layout",
+                vec![
+                    check(M_CLOCK_TIME, "Time above the date", layout == Some(ClockLayout::TimeOnTop)),
+                    check(M_CLOCK_DATE, "Date above the time", layout == Some(ClockLayout::DateOnTop)),
+                    check(M_CLOCK_LINE, "One line", layout == Some(ClockLayout::OneLine)),
+                ],
+            ));
+            items.push(Item::submenu(
+                "Do not disturb",
+                vec![Item::action(M_NOTIFICATIONS, "Turn on in Notification centre"), Item::action(M_NOTIFY_SETTINGS, "Notification settings")],
+            ));
+            items.push(Item::action(M_DATE_TIME, "Adjust date and time"));
         }
         Spot::App(_) => {
             let Some(it) = &item else { return };
+            let it = it.clone();
+            let it = &it;
             // Its recent files, like a taskbar jump list.
             let exe = std::iter::once(&it.key).chain(it.also.iter()).find(|e| e.ends_with(".exe") && !e.starts_with("root:")).cloned();
             let files = exe.map(|e| crate::recents::for_program(&e, 6)).unwrap_or_default();
+            items.push(Item::Header(it.name.clone()));
             if !files.is_empty() {
-                items.push(Item::Header("Recent".into()));
-                for (n, (label, _)) in files.iter().enumerate() {
-                    items.push(Item::action(M_RECENT + n as u32, label.clone()));
-                }
-                items.push(Item::Separator);
+                let list = files.iter().enumerate().map(|(n, (label, _))| Item::action(M_RECENT + n as u32, label.clone())).collect();
+                items.push(Item::submenu("Recent", list));
             }
             recent_files = files;
-            items.push(Item::Header(it.name.clone()));
+            // Several windows: pick one by its title.
+            if it.windows.len() > 1 {
+                let list = it
+                    .windows
+                    .iter()
+                    .take(20)
+                    .enumerate()
+                    .map(|(n, w)| {
+                        let mut buf = [0u16; 128];
+                        let len = unsafe { GetWindowTextW(*w, &mut buf) } as usize;
+                        let title = String::from_utf16_lossy(&buf[..len]);
+                        Item::action(M_WINDOW + n as u32, if title.is_empty() { format!("Window {}", n + 1) } else { title })
+                    })
+                    .collect();
+                items.push(Item::submenu("Windows", list));
+            }
+            if !recent_files.is_empty() || it.windows.len() > 1 {
+                items.push(Item::Separator);
+            }
             if it.launch.is_some() {
                 items.push(Item::action(M_NEW, if it.windows.is_empty() { "Open" } else { "Open new window" }));
             }
@@ -1643,12 +1785,75 @@ fn context_menu(spot: Spot) {
                     util::shell_open(&lnk.to_string_lossy());
                 }
             }
+            c if (M_WINDOW..M_WINDOW + 20).contains(&c) => {
+                if let Some(w) = item.as_ref().and_then(|it| it.windows.get((c - M_WINDOW) as usize)) {
+                    layout::bring_forward(*w);
+                }
+            }
+            M_TASKMGR => {
+                util::shell_open("taskmgr.exe");
+            }
+            M_TERMINAL => {
+                if !util::shell_open("wt.exe") {
+                    util::shell_open("powershell.exe");
+                }
+            }
+            M_WIN_SETTINGS => {
+                util::shell_open("ms-settings:");
+            }
+            M_FILES => {
+                util::shell_open("explorer.exe");
+            }
+            M_DEVICES => {
+                util::shell_open("devmgmt.msc");
+            }
+            M_DISKS => {
+                util::shell_open("diskmgmt.msc");
+            }
+            M_EVENTS => {
+                util::shell_open("eventvwr.msc");
+            }
+            M_RUN => press_with_win(0x52), // Win+R
+            M_DESKTOP => press_with_win(0x44), // Win+D
+            M_LOCK => crate::run(Act::Lock),
+            M_SIGN_OUT => crate::run(Act::SignOut),
+            M_SLEEP => {
+                let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+            }
+            M_RESTART => crate::run(Act::Restart),
+            M_SHUT_DOWN => crate::run(Act::ShutDown),
+            M_CALENDAR => click(Spot::Clock),
+            M_NOTIFICATIONS => press_with_win(0x4E), // Win+N
+            M_QUICK => click(Spot::Status(0)),
+            M_NOTIFY_SETTINGS => {
+                util::shell_open("ms-settings:notifications");
+            }
+            M_DATE_TIME => {
+                util::shell_open("ms-settings:dateandtime");
+            }
+            M_CLOCK_TIME => crate::save_setting("clock_layout", "time"),
+            M_CLOCK_DATE => crate::save_setting("clock_layout", "date"),
+            M_CLOCK_LINE => crate::save_setting("clock_layout", "line"),
             M_START_WINDOWS => open_windows_start(),
             M_START_SETTINGS => crate::run(Act::Settings),
             M_START_TAKEOVER => crate::run(Act::Taskbar),
             M_START_QUIT => crate::run(Act::Quit),
             _ => {}
         }
+    }
+}
+
+/// Presses Windows + `vk` (Run, Desktop, Notification centre).
+fn press_with_win(vk: u16) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
+    };
+    let key = |k: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, ..Default::default() } },
+    };
+    unsafe {
+        SendInput(&[key(VK_LWIN, false), key(VIRTUAL_KEY(vk), false), key(VIRTUAL_KEY(vk), true), key(VK_LWIN, true)], std::mem::size_of::<INPUT>() as i32);
     }
 }
 
@@ -1960,7 +2165,16 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_pos(lp);
             crate::preview::hide();
-            if let Some(Spot::App(i)) = with(|d| spot_at(d, x, y)).flatten() {
+            let spot = with(|d| spot_at(d, x, y)).flatten();
+            // Start, ^, the status pill and the clock open on press, not
+            // release: a click feels instant (the dock never takes focus,
+            // so an open popup stays open until this toggles it).
+            if let Some(sp) = spot.filter(|sp| opens_on_press(*sp)) {
+                hide_label();
+                click(sp);
+                return LRESULT(0);
+            }
+            if let Some(Spot::App(i)) = spot {
                 with(|d| d.drag = Some(Drag { index: i, start_x: x, x, y, active: false }));
                 let _ = SetCapture(hwnd);
             }
@@ -2026,7 +2240,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 (changed || mag, spot)
             });
             if with(|d| d.mouse_x.is_some() != (d.magnify >= 1.0)).unwrap_or(false) {
-                SetTimer(Some(hwnd), TIMER_MAGNIFY, 15, None);
+                crate::frames::start(hwnd, TIMER_MAGNIFY);
             }
             if let Some((true, spot)) = changed {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2046,7 +2260,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 d.hover = None;
                 d.mouse_x = None;
             });
-            SetTimer(Some(hwnd), TIMER_MAGNIFY, 15, None);
+            crate::frames::start(hwnd, TIMER_MAGNIFY);
             crate::preview::unhover();
             hide_label();
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2067,7 +2281,8 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 _ => {
-                    if let Some(spot) = with(|d| spot_at(d, x, y)).flatten() {
+                    // Start, ^, status and clock already acted on press.
+                    if let Some(spot) = with(|d| spot_at(d, x, y)).flatten().filter(|sp| !opens_on_press(*sp)) {
                         hide_label();
                         click(spot);
                     }
@@ -2090,6 +2305,14 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 hide_label();
                 crate::preview::hide();
                 context_menu(spot);
+            }
+            LRESULT(0)
+        }
+        // A screen-synced animation frame: step each running animation
+        // exactly as its timer used to.
+        m if m == crate::frames::message() && m != 0 => {
+            for id in crate::frames::due(hwnd) {
+                dock_proc(hwnd, WM_TIMER, WPARAM(id), LPARAM(0));
             }
             LRESULT(0)
         }
@@ -2339,15 +2562,39 @@ unsafe fn text(dc: HDC, s: &str, mut r: RECT, font: HFONT, color: COLORREF, flag
 }
 
 
+thread_local! {
+    /// The dock's back buffer (DC, bitmap, the DC's old bitmap, size), kept
+    /// between paints: animation repaints every frame, and making a new
+    /// bitmap each time is wasted work.
+    static BACK: std::cell::Cell<Option<(HDC, HBITMAP, HGDIOBJ, i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A back buffer of at least this size (made again only when it changes).
+unsafe fn back_buffer(hdc: HDC, w: i32, h: i32) -> HDC {
+    if let Some((dc, _, _, bw, bh)) = BACK.get() {
+        if bw == w && bh == h {
+            return dc;
+        }
+    }
+    if let Some((dc, bmp, old, _, _)) = BACK.take() {
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+    }
+    let dc = CreateCompatibleDC(Some(hdc));
+    let bmp = CreateCompatibleBitmap(hdc, w, h);
+    let old = SelectObject(dc, bmp.into());
+    BACK.set(Some((dc, bmp, old, w, h)));
+    dc
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let (w, h) = (rc.right, rc.bottom);
-    let mem = CreateCompatibleDC(Some(hdc));
-    let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
-    let old = SelectObject(mem, bmp.into());
+    let mem = back_buffer(hdc, w.max(1), h.max(1));
     SetBkMode(mem, TRANSPARENT);
     fill(mem, rc, BG);
     let shapes = crate::gfx::batch(mem);
@@ -2541,10 +2788,9 @@ unsafe fn paint(hwnd: HWND) {
     });
 
     drop(shapes);
-    let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    let _ = DeleteObject(bmp.into());
-    let _ = DeleteDC(mem);
+    // Only the part Windows asked for goes to the screen.
+    let p = ps.rcPaint;
+    let _ = BitBlt(hdc, p.left, p.top, p.right - p.left, p.bottom - p.top, Some(mem), p.left, p.top, SRCCOPY);
     let _ = EndPaint(hwnd, &ps);
 }
 

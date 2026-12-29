@@ -3,3 +3,5 @@
 *.exe
 # Old builds set aside; safe to delete.
 /_to_delete/
+# Git bundles (backups of unpushed work) stay out of the repo.
+*.bundle

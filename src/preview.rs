@@ -23,7 +23,7 @@ use crate::search::{BG, DIM, LINE, ROW_SEL, TEXT};
 const T_SHOW: usize = 1;
 const T_HIDE: usize = 2;
 /// Hover this long before previews appear (moving between apps is instant).
-const SHOW_DELAY: u32 = 420;
+const SHOW_DELAY: u32 = 320;
 const HIDE_DELAY: u32 = 320;
 
 // Sizes at 100% scale.

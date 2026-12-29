@@ -16,6 +16,7 @@ mod bt;
 mod config;
 mod dock;
 mod flyouts;
+mod frames;
 mod gfx;
 mod glyphs;
 mod guard;

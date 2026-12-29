@@ -33,12 +33,10 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
-    "Wi-Fi, sound and battery have their own spot next to ^. Click it for quick settings: Wi-Fi, Bluetooth, airplane mode, brightness, volume and more.",
-    "A bigger, roomier dock with magnify on hover and smooth resizing. Make it yours in Settings › Dock look.",
-    "Rearranging dock icons is instant: the new order shows the moment you let go.",
-    "New icons throughout (Phosphor), and Glint does next to nothing while nothing changes.",
-    "Scroll over an open app to change just its volume, right-click it for its recent files, and pick your speakers in quick settings. Settings has a search box.",
-    "New in Settings: Startup (On, Later or Off for each app that starts with Windows) and Background apps (see what's running with no window, and end it now or when unused).",
+    "Sound output now goes one level deeper: open a speaker or headset to set its volume and each app's volume and mute on it, with live levels. \u{201C}Play on\u{201D} sends an app to another output.",
+    "Glint's menus have submenus: right-click the start button for Windows' tools and Shut down or sign out, an app for its recent files and windows, and the clock for its layout.",
+    "A snappier dock: start, ^, the status icons and the clock open as you press, animations follow your screen's refresh, and the dock wakes up less often.",
+    "Joining or switching Wi-Fi no longer freezes Glint while Windows connects.",
 ];
 
 const SIDEBAR_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
@@ -795,9 +793,7 @@ fn scroll_by(hwnd: HWND, delta: f32) {
     let n = with(|p| current_rows(p, &c).len()).unwrap_or(0);
     let max = max_scroll(hwnd, n);
     with(|p| p.scroll_to = (p.scroll_to + delta).clamp(0.0, max));
-    unsafe {
-        SetTimer(Some(hwnd), TIMER_ANIM, 15, None);
-    }
+    crate::frames::start(hwnd, TIMER_ANIM);
 }
 
 /// One frame of scrolling and toggle sliding; stops the timer when done.
@@ -813,7 +809,7 @@ fn anim_tick(hwnd: HWND) {
     .unwrap_or(false);
     unsafe {
         if !busy {
-            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+            crate::frames::stop(hwnd, TIMER_ANIM);
         }
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -1231,9 +1227,7 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             match &r.control {
                 Control::Toggle(v) => {
                     with(|p| p.toggle_anim = Some((i, std::time::Instant::now())));
-                    unsafe {
-                        SetTimer(Some(hwnd), TIMER_ANIM, 15, None);
-                    }
+                    crate::frames::start(hwnd, TIMER_ANIM);
                     save(r.key, if *v { "false" } else { "true" });
                 }
                 Control::Button(_) => {
@@ -1521,6 +1515,12 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             LRESULT(0)
         }
+        m if m == crate::frames::message() && m != 0 => {
+            for id in crate::frames::due(hwnd) {
+                proc_(hwnd, WM_TIMER, WPARAM(id), LPARAM(0));
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_ANIM => {
             anim_tick(hwnd);
             LRESULT(0)
@@ -1655,6 +1655,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_DESTROY => {
+            crate::frames::stop_all(hwnd);
             // Settings is the heaviest window: hand its memory back after.
             util::trim_memory();
             if with(|p| p.capture.is_some()).unwrap_or(false) {

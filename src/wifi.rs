@@ -237,3 +237,108 @@ pub fn disconnect() {
         }
     }
 }
+
+// --- The Wi-Fi worker ----------------------------------------------------------
+//
+// Connecting, joining and even opening the Wi-Fi service can take seconds
+// when the adapter is busy, so the window thread never calls Windows' Wi-Fi
+// API for those itself: it hands the work here and gets a message back.
+
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Mutex;
+
+/// Work for the Wi-Fi worker.
+pub enum Job {
+    /// Ask the adapter to look for networks, then list what it knows.
+    Scan,
+    /// Just list the networks the last scan found.
+    List,
+    /// Connect with a saved profile.
+    Connect { ssid: String, profile: String },
+    Disconnect { ssid: String },
+    /// Join a network Windows hasn't saved (password for secured ones).
+    Join { net: Network, password: Option<String> },
+    /// Forget a saved profile (after a wrong password).
+    Forget { ssid: String },
+}
+
+static JOBS: Mutex<Option<Sender<(Job, isize, u32)>>> = Mutex::new(None);
+static LIST: Mutex<Vec<Network>> = Mutex::new(Vec::new());
+static NOTE: Mutex<Option<String>> = Mutex::new(None);
+/// Whether the worker found a Wi-Fi adapter (true until it looks).
+static HAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether this PC has Wi-Fi, as the worker last saw it (no waiting).
+pub fn has_wifi_cached() -> bool {
+    HAS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Hands `job` to the worker; `msg` is posted to `hwnd` when it's done (the
+/// network list and any note are then ready in `cached` and `take_note`).
+pub fn request(job: Job, reply: (windows::Win32::Foundation::HWND, u32)) {
+    let mut guard = match JOBS.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if guard.is_none() {
+        let (tx, rx) = channel::<(Job, isize, u32)>();
+        std::thread::spawn(move || {
+            for (job, hwnd, msg) in rx {
+                let note = run(job);
+                HAS.store(available(), std::sync::atomic::Ordering::Relaxed);
+                let list = networks();
+                if let Ok(mut l) = LIST.lock() {
+                    *l = list;
+                }
+                if note.is_some() {
+                    if let Ok(mut n) = NOTE.lock() {
+                        *n = note;
+                    }
+                }
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(windows::Win32::Foundation::HWND(hwnd as *mut _)),
+                        msg,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        });
+        *guard = Some(tx);
+    }
+    if let Some(tx) = guard.as_ref() {
+        let _ = tx.send((job, reply.0 .0 as isize, reply.1));
+    }
+}
+
+/// Runs one job; a note for the person when there's something to say.
+fn run(job: Job) -> Option<String> {
+    match job {
+        Job::Scan => {
+            scan();
+            None
+        }
+        Job::List => None,
+        Job::Connect { ssid, profile } => (!connect(&profile)).then(|| format!("Couldn't connect to {ssid}")),
+        Job::Disconnect { ssid } => {
+            disconnect();
+            Some(format!("Disconnected from {ssid}"))
+        }
+        Job::Join { net, password } => join(&net, password.as_deref()).err(),
+        Job::Forget { ssid } => {
+            forget(&ssid);
+            None
+        }
+    }
+}
+
+/// The networks the worker last listed (strongest first, connected on top).
+pub fn cached() -> Vec<Network> {
+    LIST.lock().map(|l| l.clone()).unwrap_or_default()
+}
+
+/// A note from the last job that had one (taken once).
+pub fn take_note() -> Option<String> {
+    NOTE.lock().ok().and_then(|mut n| n.take())
+}

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.11
+
+- Quick settings › Sound output: each speaker or headset has a page (its `>`) with its own volume and mute, "Make default", and every app playing on it with its own volume slider, mute (click its icon), a live level bar and the scroll wheel. Apps playing now come first. The page reads levels ten times a second only while it's open; everything runs on the audio worker, and slider drags send only their latest value.
+- Play on: send an app's sound to another output (or back to the default) from its row. This uses the same interface as Windows' own volume mixer settings, which Microsoft hasn't documented; if a Windows update changes it, only Play on stops working.
+- Menus have submenus, nested as deep as needed: they open after a short hover or with → / Enter, ← or Esc closes one level, there's a grace period for moving diagonally into an open submenu, and they flip sides at the screen's edge and stay above the dock.
+- Start button right-click: Task Manager, Terminal, Settings, File Explorer, System tools › (Device Manager, Disk Management, Event Viewer), Run, Shut down or sign out › (Lock, Sign out, Sleep, Restart, Shut down), Desktop, and Glint › (settings, Windows Start menu, Windows taskbar, Quit).
+- App right-click: Recent › and, with several windows, Windows › to pick one by title.
+- Clock right-click: Calendar, Notification centre, Quick settings, Clock layout ›, Do not disturb ›, Adjust date and time.
+- Dock: start, ^, the status icons and the clock act on press instead of release. Animations (slide, resize, magnify, the ^, Settings scrolling) are paced by the screen's refresh instead of a 15.6 ms timer and stop when nothing moves. The dock keeps its drawing buffer between paints and copies only what changed. Tooltips, menus and other apps' popups no longer trigger a dock refresh; focus moving between listed apps just repaints. Window previews appear sooner.
+- Wi-Fi: scanning, listing, connecting, disconnecting, joining and forgetting run on their own worker thread, in quick settings and the Wi-Fi panel alike, so a busy adapter can't freeze Glint (the cause of the two 9-second hangs in the 0.5.10 log).
+- Git bundles are kept out of the repo.
+
 ## 0.5.10
 
 - Settings › Startup: everything that starts when you sign in, with On / Later / Off. Switching works the way Task Manager does (nothing is deleted, and both always agree). "Later" is Glint's own: Windows doesn't start the app, Glint does, a little after sign-in and one app at a time, so the desktop comes up faster. Apps installed for every user need an administrator, so their button opens Windows' startup page.

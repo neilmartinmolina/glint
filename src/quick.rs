@@ -36,8 +36,14 @@ const WM_QUICK_BT: u32 = WM_APP + 42;
 const WM_QUICK_JOIN: u32 = WM_APP + 43;
 /// The sound outputs were read (or the default changed).
 const WM_QUICK_SOUND: u32 = WM_APP + 44;
+/// The Wi-Fi worker finished a job (list and note are ready).
+const WM_QUICK_WIFI: u32 = WM_APP + 45;
 /// While the Wi-Fi page is open: re-read the networks.
 const TIMER_WIFI: usize = 1;
+/// The output page's levels, ten times a second while it's open.
+const TIMER_LEVELS: usize = 2;
+/// The audio worker read an output's page.
+const WM_QUICK_DEVICE: u32 = WM_APP + 47;
 
 // Sizes at 100%.
 const W: f32 = 360.0;
@@ -75,6 +81,8 @@ enum Page {
     WiFi,
     Bluetooth,
     Sound,
+    /// One output's page (under Sound output): its volume and its apps.
+    Device,
 }
 
 /// Most rows a list page shows.
@@ -103,6 +111,16 @@ enum Hit {
     Refresh,
     /// Connect with the password typed.
     Join,
+    /// An output row's `>`: open its page.
+    Open(usize),
+    /// The output page: its mute, its volume, "Make default".
+    DevMute,
+    DevVolume,
+    MakeDefault,
+    /// An app on the output page: its icon (mute), its slider, Play on.
+    AppMute(usize),
+    AppVolume(usize),
+    PlayOn(usize),
 }
 
 /// One row of a list page (Wi-Fi, Bluetooth, Accessibility).
@@ -118,6 +136,11 @@ enum Item {
     New(usize),
     /// A speaker or headphones, by index into `mixer::OUTPUTS`.
     Output(usize),
+    /// The output page: its own volume row, "Make default", an app (by
+    /// index into `mixer::DEVICE`'s apps).
+    DeviceVolume,
+    MakeDefault,
+    App(usize),
     Header(&'static str),
     Note(String),
 }
@@ -127,6 +150,7 @@ impl Item {
         match self {
             Item::Header(_) => 30.0,
             Item::Note(_) => 40.0,
+            Item::App(_) => 62.0,
             _ => PAGE_ROW,
         }
     }
@@ -140,6 +164,9 @@ const MAX_NEW: usize = 4;
 enum Slider {
     Brightness,
     Volume,
+    /// The output page's own volume, and an app's on it.
+    Device,
+    App(usize),
 }
 
 struct Fonts {
@@ -176,6 +203,15 @@ struct Quick {
     /// A network Glint just saved a password for, and when: if it hasn't
     /// connected after a while, the password was likely wrong.
     joined: Option<(String, std::time::Instant)>,
+    /// The output whose page is open (its id).
+    device: Option<String>,
+    /// Level reads since the output page opened (every 20th is a full one).
+    level_reads: u32,
+    /// A Glint menu (Play on) is open over the panel: losing focus to it
+    /// doesn't close the panel.
+    in_menu: bool,
+    /// App icons on the output page, by app key.
+    app_icons: std::collections::HashMap<String, Option<crate::icons::Icon>>,
 }
 
 thread_local! {
@@ -241,6 +277,10 @@ pub fn create(hinst: HINSTANCE) {
                 edit_brush: CreateSolidBrush(ROW_SEL),
                 center: (0, 0),
                 joined: None,
+                device: None,
+                level_reads: 0,
+                in_menu: false,
+                app_icons: std::collections::HashMap::new(),
             })
         });
     }
@@ -297,7 +337,7 @@ pub fn show(anchor: (i32, i32)) {
 
 /// Nearby networks: the connected one first, then by signal.
 fn sorted_networks() -> Vec<crate::wifi::Network> {
-    let mut n = crate::wifi::networks();
+    let mut n = crate::wifi::cached();
     n.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal.cmp(&a.signal)));
     n
 }
@@ -308,6 +348,7 @@ pub fn hide() {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = KillTimer(Some(hwnd), TIMER_WIFI);
+        let _ = KillTimer(Some(hwnd), TIMER_LEVELS);
     }
     crate::dock::popups_changed();
     util::trim_memory();
@@ -425,6 +466,21 @@ fn items(q: &Quick) -> Vec<Item> {
                 Some(o) => v.extend((0..o.len().min(MAX_ROWS)).map(Item::Output)),
             }
         }
+        Page::Device => match crate::mixer::DEVICE.lock().ok().and_then(|d| d.clone()) {
+            Some(d) if Some(&d.id) == q.device.as_ref() => {
+                v.push(Item::DeviceVolume);
+                if !d.default {
+                    v.push(Item::MakeDefault);
+                }
+                v.push(Item::Header("Apps"));
+                if d.apps.is_empty() {
+                    v.push(Item::Note("Nothing is playing on this device".into()));
+                } else {
+                    v.extend((0..d.apps.len().min(MAX_ROWS)).map(Item::App));
+                }
+            }
+            _ => v.push(Item::Note("Looking\u{2026}".into())),
+        },
         Page::Bluetooth => {
             if !tile_on(q, Tile::Bluetooth) {
                 v.push(Item::Note("Bluetooth is off".into()));
@@ -524,6 +580,9 @@ struct Geo {
     link: Option<RECT>,
     /// The Join button on the password row.
     join: Option<RECT>,
+    /// Buttons inside rows (an output's `>`, mute, Play on) and sliders.
+    buttons: Vec<(Hit, RECT)>,
+    tracks: Vec<(Slider, RECT)>,
 }
 
 fn geo(hwnd: HWND, q: &Quick) -> Geo {
@@ -603,6 +662,22 @@ fn geo(hwnd: HWND, q: &Quick) -> Geo {
                     let cy = (r.top + r.bottom) / 2;
                     g.join = Some(RECT { left: r.right - px(84.0), top: cy - px(15.0), right: r.right - px(8.0), bottom: cy + px(15.0) });
                 }
+                let row_index = g.rows.len();
+                match it {
+                    Item::Output(_) => g.buttons.push((Hit::Open(row_index), RECT { left: r.right - px(40.0), ..r })),
+                    Item::MakeDefault => g.buttons.push((Hit::MakeDefault, r)),
+                    Item::DeviceVolume => {
+                        g.buttons.push((Hit::DevMute, RECT { left: r.left + px(6.0), right: r.left + px(42.0), ..r }));
+                        g.tracks.push((Slider::Device, RECT { left: r.left + px(52.0), right: r.right - px(18.0), ..r }));
+                    }
+                    Item::App(n) => {
+                        let mid = r.top + px(30.0);
+                        g.buttons.push((Hit::AppMute(n), RECT { left: r.left + px(6.0), top: r.top + px(8.0), right: r.left + px(42.0), bottom: r.bottom - px(8.0) }));
+                        g.buttons.push((Hit::PlayOn(n), RECT { left: r.right - px(118.0), top: r.top + px(4.0), right: r.right - px(6.0), bottom: mid }));
+                        g.tracks.push((Slider::App(n), RECT { left: r.left + px(52.0), top: mid, right: r.right - px(18.0), bottom: r.bottom }));
+                    }
+                    _ => {}
+                }
                 g.rows.push((r, it));
                 t += h;
             }
@@ -674,6 +749,18 @@ fn hit_test(hwnd: HWND, x: i32, y: i32) -> Option<Hit> {
                 if g.link.as_ref().is_some_and(inside) {
                     return Some(Hit::Link);
                 }
+                if let Some((h, _)) = g.buttons.iter().find(|(_, r)| inside(r)) {
+                    return Some(*h);
+                }
+                if let Some((sl, _)) = g.tracks.iter().find(|(_, r)| inside(r)) {
+                    return Some(match sl {
+                        Slider::App(n) => Hit::AppVolume(*n),
+                        _ => Hit::DevVolume,
+                    });
+                }
+                if q.page == Page::Device {
+                    return None;
+                }
                 // Headers and notes don't do anything.
                 g.rows
                     .iter()
@@ -705,6 +792,7 @@ fn set_slider_at(hwnd: HWND, which: Slider, x: i32) {
         match which {
             Slider::Brightness => g.bright_track,
             Slider::Volume => Some(g.vol_track),
+            other => g.tracks.iter().find(|(s, _)| *s == other).map(|(_, r)| *r),
         }
     })
     .flatten() else {
@@ -717,9 +805,112 @@ fn set_slider_at(hwnd: HWND, which: Slider, x: i32) {
             status::set_volume(t);
             crate::dock::status_changed();
         }
+        // The panel shows the new level at once; the audio worker applies
+        // it (and only the latest, if the drag outruns it).
+        Slider::Device => {
+            if let Some(id) = edit_device(|d| {
+                d.volume = Some(t);
+                d.muted = false;
+            }) {
+                crate::mixer::set_device_volume(id, t);
+                crate::dock::status_changed();
+            }
+        }
+        Slider::App(n) => {
+            let mut key = None;
+            if let Some(id) = edit_device(|d| {
+                if let Some(a) = d.apps.get_mut(n) {
+                    a.volume = t;
+                    a.muted = false;
+                    key = Some(a.key.clone());
+                }
+            }) {
+                if let Some(k) = key {
+                    crate::mixer::set_app_volume(id, k, t);
+                }
+            }
+        }
     }
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Changes the output page's data in place (what the panel shows until the
+/// next read); returns the output's id.
+fn edit_device(f: impl FnOnce(&mut crate::mixer::DeviceView)) -> Option<String> {
+    let mut d = crate::mixer::DEVICE.lock().ok()?;
+    let v = d.as_mut()?;
+    f(v);
+    Some(v.id.clone())
+}
+
+/// Opens output `id`'s page.
+fn open_device(hwnd: HWND, id: String) {
+    with(|q| {
+        q.page = Page::Device;
+        q.device = Some(id.clone());
+        q.level_reads = 0;
+        q.hover = None;
+        q.message = None;
+    });
+    if let Ok(mut d) = crate::mixer::DEVICE.lock() {
+        // Not someone else's page from before.
+        if d.as_ref().is_some_and(|d| d.id != id) {
+            *d = None;
+        }
+    }
+    crate::mixer::read_device(id, true, (hwnd, WM_QUICK_DEVICE));
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_LEVELS, 100, None);
+    }
+    resize(hwnd);
+}
+
+/// Play on: a menu of outputs for app `n`; the choice goes to the worker.
+fn play_on_menu(hwnd: HWND, n: usize) {
+    let Some(d) = crate::mixer::DEVICE.lock().ok().and_then(|d| d.clone()) else { return };
+    let Some(app) = d.apps.get(n).cloned() else { return };
+    if app.pids.is_empty() {
+        return;
+    }
+    let outs = crate::mixer::OUTPUTS.lock().ok().and_then(|o| o.clone()).unwrap_or_default();
+    let mut items = vec![crate::menu::Item::Header(format!("Play {} on", app.name))];
+    items.push(crate::menu::Item::Action { id: 1, label: "Default output".into(), shortcut: None, checked: app.routed_to.is_none() });
+    for (i, o) in outs.iter().enumerate() {
+        items.push(crate::menu::Item::Action { id: 10 + i as u32, label: o.name.clone(), shortcut: None, checked: app.routed_to.as_deref() == Some(o.id.as_str()) });
+    }
+    // Where the Play on button is, on screen.
+    let place = with(|q| {
+        let g = geo(hwnd, q);
+        g.buttons.iter().find(|(h, _)| *h == Hit::PlayOn(n)).map(|(_, r)| *r)
+    })
+    .flatten()
+    .map(|r| {
+        let mut pt = windows::Win32::Foundation::POINT { x: r.right, y: r.top };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+        }
+        crate::menu::Place { x: pt.x - (160.0 * scale_of(hwnd)) as i32, bottom: pt.y, centered: false }
+    });
+    let Some(place) = place else { return };
+    with(|q| q.in_menu = true);
+    let choice = crate::menu::show(items, place);
+    with(|q| q.in_menu = false);
+    util::force_foreground(hwnd);
+    let target = match choice {
+        Some(1) => None,
+        Some(i) if i >= 10 => match outs.get((i - 10) as usize) {
+            Some(o) => Some(o.id.clone()),
+            None => return,
+        },
+        _ => return,
+    };
+    let label = target.as_ref().and_then(|t| outs.iter().find(|o| &o.id == t)).map(|o| o.name.clone()).unwrap_or_else(|| "the default output".into());
+    with(|q| q.message = Some(format!("{} now plays on {label}", app.name)));
+    crate::mixer::play_on(app.pids.clone(), target, (hwnd, WM_QUICK_DEVICE));
+    if let Some(id) = with(|q| q.device.clone()).flatten() {
+        crate::mixer::read_device(id, true, (hwnd, WM_QUICK_DEVICE));
     }
 }
 
@@ -801,17 +992,12 @@ fn join(hwnd: HWND) {
     let n = unsafe { GetWindowTextW(edit, &mut buf) } as usize;
     let pw = String::from_utf16_lossy(&buf[..n]);
     let Some(net) = nets.into_iter().find(|n| n.ssid == ssid) else { return };
-    let ok = crate::wifi::join(&net, Some(&pw));
-    let msg = match &ok {
-        Ok(()) => format!("Connecting to {}\u{2026}", net.ssid),
-        Err(e) => e.clone(),
-    };
+    // Joining runs on the Wi-Fi worker: a busy adapter can take seconds.
+    crate::wifi::request(crate::wifi::Job::Join { net: net.clone(), password: Some(pw) }, (hwnd, WM_QUICK_WIFI));
     close_password();
     with(|q| {
-        q.message = Some(msg);
-        if ok.is_ok() {
-            q.joined = Some((net.ssid.clone(), std::time::Instant::now()));
-        }
+        q.message = Some(format!("Connecting to {}\u{2026}", net.ssid));
+        q.joined = Some((net.ssid.clone(), std::time::Instant::now()));
     });
     resize(hwnd);
     unsafe {
@@ -862,7 +1048,8 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
         }
         Hit::More(i) => match all.get(i) {
             Some(Tile::WiFi) => {
-                crate::wifi::scan();
+                // Shows what's known now; the scan's results arrive by message.
+                crate::wifi::request(crate::wifi::Job::Scan, (hwnd, WM_QUICK_WIFI));
                 let nets = sorted_networks();
                 with(|q| {
                     q.networks = nets;
@@ -936,6 +1123,75 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             util::shell_open("ms-settings:");
             return;
         }
+        Hit::Back if with(|q| q.page) == Some(Page::Device) => {
+            // Up one level: back to the list of outputs.
+            with(|q| {
+                q.page = Page::Sound;
+                q.device = None;
+                q.hover = None;
+                q.message = None;
+            });
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_LEVELS);
+            }
+            crate::mixer::read_outputs((hwnd, WM_QUICK_SOUND));
+            resize(hwnd);
+        }
+        Hit::Open(i) => {
+            let id = with(|q| match geo(hwnd, q).rows.get(i).map(|r| r.1.clone()) {
+                Some(Item::Output(n)) => crate::mixer::OUTPUTS.lock().ok().and_then(|o| o.as_ref().and_then(|o| o.get(n).map(|o| o.id.clone()))),
+                _ => None,
+            })
+            .flatten();
+            if let Some(id) = id {
+                open_device(hwnd, id);
+            }
+        }
+        Hit::DevMute => {
+            let mut now = false;
+            if let Some(id) = edit_device(|d| {
+                d.muted = !d.muted;
+                now = d.muted;
+            }) {
+                crate::mixer::set_device_mute(id, now);
+                crate::dock::status_changed();
+            }
+        }
+        Hit::DevVolume => {
+            with(|q| q.dragging = Some(Slider::Device));
+            unsafe {
+                let _ = SetCapture(hwnd);
+            }
+            set_slider_at(hwnd, Slider::Device, x);
+        }
+        Hit::AppVolume(n) => {
+            with(|q| q.dragging = Some(Slider::App(n)));
+            unsafe {
+                let _ = SetCapture(hwnd);
+            }
+            set_slider_at(hwnd, Slider::App(n), x);
+        }
+        Hit::AppMute(n) => {
+            let mut change = None;
+            if let Some(id) = edit_device(|d| {
+                if let Some(a) = d.apps.get_mut(n) {
+                    a.muted = !a.muted;
+                    change = Some((a.key.clone(), a.muted));
+                }
+            }) {
+                if let Some((key, mute)) = change {
+                    crate::mixer::set_app_mute(id, key, mute);
+                }
+            }
+        }
+        Hit::PlayOn(n) => play_on_menu(hwnd, n),
+        Hit::MakeDefault => {
+            if let Some(d) = crate::mixer::DEVICE.lock().ok().and_then(|d| d.clone()) {
+                with(|q| q.message = Some(format!("Switching to {}\u{2026}", d.name)));
+                crate::mixer::set_default(d.id.clone(), (hwnd, WM_QUICK_SOUND));
+                crate::mixer::read_device(d.id, true, (hwnd, WM_QUICK_DEVICE));
+            }
+        }
         Hit::Back => {
             close_password();
             with(|q| {
@@ -962,7 +1218,7 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
         }
         Hit::Refresh => {
             if with(|q| q.page) == Some(Page::WiFi) {
-                crate::wifi::scan();
+                crate::wifi::request(crate::wifi::Job::Scan, (hwnd, WM_QUICK_WIFI));
                 with(|q| q.message = Some("Scanning\u{2026}".into()));
             } else {
                 crate::bt::scan();
@@ -974,6 +1230,7 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
             util::shell_open(match page {
                 Page::WiFi => "ms-settings:network-wifi",
                 Page::Sound => "ms-settings:apps-volume",
+                Page::Device => "ms-settings:sound",
                 _ => "ms-settings:bluetooth",
             });
             return;
@@ -999,22 +1256,17 @@ fn click(hwnd: HWND, hit: Hit, x: i32) {
                 Some(Item::Net(n)) => {
                     let Some(net) = nets.get(n).cloned() else { return };
                     close_password();
+                    // All of these run on the Wi-Fi worker; the panel says
+                    // what's happening and updates when it's done.
                     if net.connected {
-                        crate::wifi::disconnect();
-                        with(|q| q.message = Some(format!("Disconnected from {}", net.ssid)));
+                        crate::wifi::request(crate::wifi::Job::Disconnect { ssid: net.ssid.clone() }, (hwnd, WM_QUICK_WIFI));
+                        with(|q| q.message = Some(format!("Disconnecting from {}\u{2026}", net.ssid)));
                     } else if let Some(p) = &net.profile {
-                        let msg = if crate::wifi::connect(p) {
-                            format!("Connecting to {}\u{2026}", net.ssid)
-                        } else {
-                            format!("Couldn't connect to {}", net.ssid)
-                        };
-                        with(|q| q.message = Some(msg));
+                        crate::wifi::request(crate::wifi::Job::Connect { ssid: net.ssid.clone(), profile: p.clone() }, (hwnd, WM_QUICK_WIFI));
+                        with(|q| q.message = Some(format!("Connecting to {}\u{2026}", net.ssid)));
                     } else if !net.secured {
-                        let msg = match crate::wifi::join(&net, None) {
-                            Ok(()) => format!("Connecting to {}\u{2026}", net.ssid),
-                            Err(e) => e,
-                        };
-                        with(|q| q.message = Some(msg));
+                        crate::wifi::request(crate::wifi::Job::Join { net: net.clone(), password: None }, (hwnd, WM_QUICK_WIFI));
+                        with(|q| q.message = Some(format!("Connecting to {}\u{2026}", net.ssid)));
                     } else if net.joinable() {
                         // Asks for the password right under it.
                         with(|q| {
@@ -1086,7 +1338,8 @@ fn mouse(lp: LPARAM) -> (i32, i32) {
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ACTIVATE => {
-            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+            // The Play on menu takes focus for a moment: that's not leaving.
+            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !with(|q| q.in_menu).unwrap_or(false) {
                 hide();
             }
             LRESULT(0)
@@ -1144,8 +1397,47 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
             let mut pt = windows::Win32::Foundation::POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);
-            let on_brightness = matches!(hit_test(hwnd, pt.x, pt.y), Some(Hit::Brightness));
-            if on_brightness {
+            let hit = hit_test(hwnd, pt.x, pt.y);
+            let on_brightness = matches!(hit, Some(Hit::Brightness));
+            // On an output's page the wheel turns what it's over: an app, or
+            // the output itself.
+            let app = match hit {
+                Some(Hit::AppVolume(n) | Hit::AppMute(n) | Hit::PlayOn(n)) => Some(n),
+                _ => None,
+            };
+            if with(|q| q.page) == Some(Page::Device) {
+                let step = notches * 0.04;
+                match app {
+                    Some(n) => {
+                        let mut change = None;
+                        if let Some(id) = edit_device(|d| {
+                            if let Some(a) = d.apps.get_mut(n) {
+                                a.volume = (a.volume + step).clamp(0.0, 1.0);
+                                a.muted = false;
+                                change = Some((a.key.clone(), a.volume));
+                            }
+                        }) {
+                            if let Some((key, v)) = change {
+                                crate::mixer::set_app_volume(id, key, v);
+                            }
+                        }
+                    }
+                    None => {
+                        let mut level = None;
+                        if let Some(id) = edit_device(|d| {
+                            let v = (d.volume.unwrap_or(0.0) + step).clamp(0.0, 1.0);
+                            d.volume = Some(v);
+                            d.muted = false;
+                            level = Some(v);
+                        }) {
+                            if let Some(v) = level {
+                                crate::mixer::set_device_volume(id, v);
+                                crate::dock::status_changed();
+                            }
+                        }
+                    }
+                }
+            } else if on_brightness {
                 if let Some(l) = brightness::level() {
                     brightness::set((l as f32 + notches * 5.0).clamp(0.0, 100.0) as u8);
                 }
@@ -1202,6 +1494,46 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             crate::dock::status_changed();
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == TIMER_LEVELS => {
+            let next = with(|q| {
+                if q.page != Page::Device {
+                    return None;
+                }
+                q.level_reads = q.level_reads.wrapping_add(1);
+                q.device.clone().map(|id| (id, q.level_reads % 20 == 0))
+            })
+            .flatten();
+            match next {
+                // Levels ten times a second; names and Play on every 2 s.
+                Some((id, full)) if visible() => crate::mixer::read_device(id, full, (hwnd, WM_QUICK_DEVICE)),
+                _ => {
+                    let _ = KillTimer(Some(hwnd), TIMER_LEVELS);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_QUICK_DEVICE => {
+            if with(|q| q.page) == Some(Page::Device) {
+                // Icons for apps seen for the first time.
+                let apps = crate::mixer::DEVICE.lock().ok().and_then(|d| d.as_ref().map(|d| d.apps.clone())).unwrap_or_default();
+                let size = (24.0 * scale_of(hwnd)).round() as i32;
+                with(|q| {
+                    for a in &apps {
+                        if !q.app_icons.contains_key(&a.key) {
+                            let icon = a.icon.as_deref().and_then(|p| crate::icons::load(p, size));
+                            q.app_icons.insert(a.key.clone(), icon);
+                        }
+                    }
+                });
+                let rows = with(|q| items(q).len()).unwrap_or(0);
+                let shown = with(|q| geo(hwnd, q).rows.len()).unwrap_or(0);
+                if rows != shown {
+                    resize(hwnd);
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_QUICK_BT => {
             resize(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1209,9 +1541,17 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_TIMER => {
             if with(|q| q.page) == Some(Page::WiFi) && visible() {
-                // Re-read what the last scan found (cheap); scans happen on
-                // opening the page and on Refresh.
+                // Re-read what the last scan found, on the Wi-Fi worker.
+                crate::wifi::request(crate::wifi::Job::List, (hwnd, WM_QUICK_WIFI));
+            } else {
+                let _ = KillTimer(Some(hwnd), TIMER_WIFI);
+            }
+            LRESULT(0)
+        }
+        WM_QUICK_WIFI => {
+            if with(|q| q.page) == Some(Page::WiFi) && visible() {
                 let nets = sorted_networks();
+                let note = crate::wifi::take_note();
                 let n = with(|q| {
                     let before = items(q).len();
                     // A note that's done its job goes.
@@ -1223,13 +1563,20 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     if done {
                         q.message = None;
                     }
+                    // A failure (or "Disconnected") from the worker wins.
+                    if let Some(n) = note {
+                        if n.starts_with("Couldn't") || n.starts_with("Enter") || n.starts_with("This network") || n.starts_with("No Wi-Fi") {
+                            q.joined = None;
+                        }
+                        q.message = Some(n);
+                    }
                     // Just joined: connected means the password was right;
                     // still not after 12 s means it likely wasn't.
                     if let Some((ssid, at)) = q.joined.clone() {
                         if nets.iter().any(|n| n.connected && n.ssid == ssid) {
                             q.joined = None;
                         } else if at.elapsed().as_secs() >= 12 {
-                            crate::wifi::forget(&ssid);
+                            crate::wifi::request(crate::wifi::Job::Forget { ssid: ssid.clone() }, (hwnd, WM_QUICK_WIFI));
                             q.joined = None;
                             q.message = Some(format!("Couldn't join {ssid}. Check the password"));
                         }
@@ -1442,14 +1789,21 @@ unsafe fn paint(hwnd: HWND) {
                     round_fill(mem, g.back, px(8.0), HOT);
                 }
                 text_at(mem, glyphs::ARROW_LEFT, g.back, f.icon, TEXT, DT_CENTER);
+                let device = crate::mixer::DEVICE.lock().ok().and_then(|d| d.clone()).filter(|d| Some(&d.id) == q.device.as_ref());
                 let title = match q.page {
-                    Page::WiFi => "Wi-Fi",
-                    Page::Bluetooth => "Bluetooth",
-                    Page::Sound => "Sound output",
-                    _ => "Accessibility",
+                    Page::WiFi => "Wi-Fi".to_string(),
+                    Page::Bluetooth => "Bluetooth".to_string(),
+                    Page::Sound => "Sound output".to_string(),
+                    Page::Device => device.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "Sound output".into()),
+                    _ => "Accessibility".to_string(),
                 };
-                let title_r = RECT { left: g.back.right + px(8.0), top: g.back.top, right: g.w - pad - px(52.0), bottom: g.back.bottom };
-                text_at(mem, title, title_r, f.title, TEXT, DT_LEFT);
+                // Leave room for the Refresh and on/off controls where they are.
+                let title_end = match g.refresh {
+                    Some(rf) => rf.left - px(8.0),
+                    None => g.w - pad - px(12.0),
+                };
+                let title_r = RECT { left: g.back.right + px(8.0), top: g.back.top, right: title_end, bottom: g.back.bottom };
+                text_at(mem, &title, title_r, f.title, TEXT, DT_LEFT | DT_END_ELLIPSIS);
                 if let Some(sw) = g.switch {
                     let on = tile_on(q, if q.page == Page::WiFi { Tile::WiFi } else { Tile::Bluetooth });
                     switch(mem, sw, on, hot(Hit::Switch), s);
@@ -1547,11 +1901,89 @@ unsafe fn paint(hwnd: HWND) {
                             let (cx, cy) = icon_at(&r);
                             let color = if o.default { ACCENT } else { TEXT };
                             crate::sysicons::speaker(mem, cx, cy, 20.0 * s, Some(if o.default { 1.0 } else { 0.0 }), false, color, LINE);
-                            two_lines(r, &o.name, if o.default { "Playing here" } else { "" }, color, if hover && !o.default { 110 } else { 12 });
+                            two_lines(r, &o.name, if o.default { "Playing here" } else { "" }, color, if hover && !o.default { 150 } else { 76 });
+                            // `>` opens the output's page (its apps); the rest
+                            // of the row makes it the default.
+                            let open = RECT { left: r.right - px(40.0), ..r };
+                            if hot(Hit::Open(i)) {
+                                round_fill(mem, RECT { left: open.left + px(2.0), top: open.top + px(4.0), right: open.right - px(2.0), bottom: open.bottom - px(4.0) }, px(8.0), HOT);
+                            }
+                            text_at(mem, glyphs::CARET_RIGHT, open, f.caret, TEXT, DT_CENTER);
+                            let rest = RECT { right: open.left, ..r };
                             if o.default {
-                                text_at(mem, glyphs::CHECK, RECT { left: r.right - px(40.0), right: r.right - px(8.0), ..r }, f.caret, ACCENT, DT_CENTER);
+                                text_at(mem, glyphs::CHECK, RECT { left: rest.right - px(36.0), right: rest.right - px(4.0), ..rest }, f.caret, ACCENT, DT_CENTER);
                             } else if hover {
-                                action(r, "Use this");
+                                action(rest, "Use this");
+                            }
+                        }
+                        Item::DeviceVolume => {
+                            let Some(d) = device.as_ref() else { continue };
+                            let mute = RECT { left: r.left + px(6.0), right: r.left + px(42.0), ..r };
+                            if hot(Hit::DevMute) {
+                                round_fill(mem, RECT { top: r.top + px(4.0), bottom: r.bottom - px(4.0), ..mute }, px(8.0), HOT);
+                            }
+                            let (cx, cy) = ((mute.left + mute.right) as f32 / 2.0, (mute.top + mute.bottom) as f32 / 2.0);
+                            crate::sysicons::speaker(mem, cx, cy, 20.0 * s, d.volume, d.muted, if d.muted { DIM } else { TEXT }, LINE);
+                            let track = RECT { left: r.left + px(52.0), right: r.right - px(18.0), ..r };
+                            match d.volume {
+                                Some(v) => slider(mem, track, v, s, if d.muted { DIM } else { ACCENT }),
+                                None => text_at(mem, "No volume control", track, f.small, DIM, DT_LEFT),
+                            }
+                        }
+                        Item::MakeDefault => {
+                            if hot(Hit::MakeDefault) {
+                                round_fill(mem, r, px(8.0), HOT);
+                            }
+                            text_at(mem, glyphs::CHECK, RECT { left: r.left + px(6.0), right: r.left + px(42.0), ..r }, f.caret, ACCENT, DT_CENTER);
+                            text_at(mem, "Make this the default output", RECT { left: r.left + px(52.0), right: r.right - px(12.0), ..r }, f.body, ACCENT, DT_LEFT);
+                        }
+                        Item::App(n) => {
+                            let Some(a) = device.as_ref().and_then(|d| d.apps.get(*n)) else { continue };
+                            let row_hot = [Hit::AppMute(*n), Hit::AppVolume(*n), Hit::PlayOn(*n)].iter().any(|h| hot(*h));
+                            if row_hot {
+                                round_fill(mem, r, px(8.0), HOT);
+                            }
+                            // Icon (click to mute), dimmed when silent or muted.
+                            let icon_box = RECT { left: r.left + px(6.0), top: r.top + px(8.0), right: r.left + px(42.0), bottom: r.bottom - px(8.0) };
+                            if hot(Hit::AppMute(*n)) {
+                                round_fill(mem, icon_box, px(8.0), ROW_SEL);
+                            }
+                            let isz = px(24.0);
+                            let (ix, iy) = ((icon_box.left + icon_box.right) / 2 - isz / 2, (icon_box.top + icon_box.bottom) / 2 - isz / 2);
+                            match q.app_icons.get(&a.key).and_then(|i| i.as_ref()) {
+                                Some(icon) => crate::icons::draw(mem, icon.bmp, icon.size, ix, iy, isz),
+                                None => text_at(mem, if a.key == "system" { glyphs::SPEAKER_HIGH } else { glyphs::MUSIC_NOTE }, icon_box, f.icon, TEXT, DT_CENTER),
+                            }
+                            if a.muted {
+                                // A small muted speaker on the icon's corner.
+                                let b = RECT { left: icon_box.right - px(16.0), top: icon_box.bottom - px(16.0), right: icon_box.right + px(2.0), bottom: icon_box.bottom + px(2.0) };
+                                round_fill(mem, b, px(9.0), BG);
+                                text_at(mem, glyphs::SPEAKER_SLASH, b, f.small, ACCENT, DT_CENTER);
+                            }
+                            let mid = r.top + px(30.0);
+                            let name_color = if a.active { TEXT } else { DIM };
+                            let name_r = RECT { left: r.left + px(52.0), top: r.top + px(4.0), right: r.right - px(124.0), bottom: mid };
+                            text_at(mem, &a.name, name_r, f.body, name_color, DT_LEFT | DT_END_ELLIPSIS);
+                            // Play on: where it plays when it's been sent somewhere.
+                            let po = RECT { left: r.right - px(118.0), top: r.top + px(4.0), right: r.right - px(6.0), bottom: mid };
+                            if a.key != "system" {
+                                if hot(Hit::PlayOn(*n)) {
+                                    round_fill(mem, po, px(8.0), ROW_SEL);
+                                }
+                                let outs = crate::mixer::OUTPUTS.lock().ok().and_then(|o| o.clone()).unwrap_or_default();
+                                let routed = a.routed_to.as_ref().and_then(|t| outs.iter().find(|o| &o.id == t)).map(|o| o.name.clone());
+                                let text_r = RECT { right: po.right - px(22.0), ..po };
+                                text_at(mem, routed.as_deref().unwrap_or("Play on"), text_r, f.small, if routed.is_some() { ACCENT } else { DIM }, DT_RIGHT | DT_END_ELLIPSIS);
+                                text_at(mem, glyphs::CARET_DOWN, RECT { left: po.right - px(22.0), ..po }, f.small, if routed.is_some() { ACCENT } else { DIM }, DT_CENTER);
+                            }
+                            let track = RECT { left: r.left + px(52.0), top: mid, right: r.right - px(18.0), bottom: r.bottom - px(4.0) };
+                            slider(mem, track, a.volume, s, if a.muted { DIM } else { ACCENT });
+                            // The live level, a thin bar under the slider.
+                            let ty = (track.top + track.bottom) / 2 + px(10.0);
+                            let level = if a.muted { 0.0 } else { (a.peak * a.volume).clamp(0.0, 1.0) };
+                            let lw = ((track.right - track.left) as f32 * level) as i32;
+                            if lw > 0 {
+                                round_fill(mem, RECT { left: track.left, top: ty, right: track.left + lw, bottom: ty + px(2.0).max(1) }, px(2.0), if a.active { TEXT } else { DIM });
                             }
                         }
                         Item::Access(n) => {
@@ -1570,11 +2002,12 @@ unsafe fn paint(hwnd: HWND) {
                         round_fill(mem, l, px(8.0), HOT);
                     }
                     // A note on what's happening replaces the link meanwhile.
-                    let note = if matches!(q.page, Page::WiFi | Page::Sound) { q.message.clone() } else { bt.note.clone() };
+                    let note = if matches!(q.page, Page::WiFi | Page::Sound | Page::Device) { q.message.clone() } else { bt.note.clone() };
                     let label = match (note, q.page) {
                         (Some(m), _) => m,
                         (None, Page::WiFi) => "More Wi-Fi settings".into(),
                         (None, Page::Sound) => "Volume mixer".into(),
+                        (None, Page::Device) => "More sound settings".into(),
                         (None, _) => "More Bluetooth settings".into(),
                     };
                     text_at(mem, &label, RECT { left: l.left + px(12.0), right: l.right - px(36.0), ..l }, f.body, ACCENT, DT_LEFT);
