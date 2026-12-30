@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.12
+
+- The search shortcut (Ctrl+Space) is left to the app in front when it's full screen (Windows reports a full-screen game, video or presentation, or the window covers its whole screen), or when it's a game filling most of its screen, windowed or not: games are recognised by their engine's window (Minecraft Java's GLFW and LWJGL, SDL, Unity, Unreal, Source, GameMaker and others) or by name (Minecraft for Windows). Maximized everyday apps like a browser still get Glint's search. Settings › Search › Leave the shortcut to games turns it off (`search_leave_games`).
+
 ## 0.5.11
 
 - Quick settings › Sound output: each speaker or headset has a page (its `>`) with its own volume and mute, "Make default", and every app playing on it with its own volume slider, mute (click its icon), a live level bar and the scroll wheel. Apps playing now come first. The page reads levels ten times a second only while it's open; everything runs on the audio worker, and slider drags send only their latest value.

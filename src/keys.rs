@@ -18,7 +18,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -43,6 +44,75 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 static SEARCH_MODS: AtomicU32 = AtomicU32::new(0);
 static SEARCH_VK: AtomicU32 = AtomicU32::new(0);
 static SEARCH_MSG: AtomicIsize = AtomicIsize::new(0);
+/// Leave the search shortcut to full-screen apps and games.
+static LEAVE_GAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_leave_games(on: bool) {
+    LEAVE_GAMES.store(on, Ordering::SeqCst);
+}
+
+/// Window classes game engines give their windows (Minecraft Java is GLFW;
+/// older versions LWJGL).
+const GAME_CLASSES: &[&str] = &[
+    "GLFW30", "LWJGL", "SDL_app", "UnityWndClass", "UnrealWindow", "Valve001", "YYGameMakerYY", "Engine", "OgreD3D11Wnd", "CryENGINE", "Bedrock",
+];
+/// Programs that are games whatever their window says.
+const GAME_PROGRAMS: &[&str] = &["minecraft.windows.exe", "minecraftlauncher.exe"];
+
+/// Whether the search shortcut should go to the app in front instead of
+/// opening search: it's full screen (a game, a video, a presentation), or
+/// it's a game filling most of its screen, windowed or not (Minecraft).
+pub fn leave_to_app() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId};
+    if !LEAVE_GAMES.load(Ordering::Relaxed) {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        // Glint's own windows (search, panels) aren't an app in the way.
+        if pid == std::process::id() {
+            return false;
+        }
+        // Windows' own idea: a Direct3D game or a presentation in full screen.
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE || state == QUNS_BUSY {
+                return true;
+            }
+        }
+        if crate::layout::is_fullscreen(fg) {
+            return true;
+        }
+        // A game's window filling most of its screen (windowed Minecraft).
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(fg, &mut buf) as usize;
+        let class = String::from_utf16_lossy(&buf[..n]);
+        let program = crate::layout::process_path(pid)
+            .and_then(|p| std::path::Path::new(&p).file_name().map(|f| f.to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+        let game = GAME_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c)) || GAME_PROGRAMS.contains(&program.as_str());
+        if !game {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut info);
+        let m = info.rcMonitor;
+        let w = (r.right.min(m.right) - r.left.max(m.left)).max(0) as i64;
+        let h = (r.bottom.min(m.bottom) - r.top.max(m.top)).max(0) as i64;
+        let area = ((m.right - m.left) as i64 * (m.bottom - m.top) as i64).max(1);
+        w * h * 10 >= area * 6
+    }
+}
 /// Settings is recording a new shortcut: let every key through.
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
@@ -136,7 +206,15 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let vk = SEARCH_VK.load(Ordering::Relaxed);
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if vk != 0 && down && k.vkCode == vk && k.flags.0 & LLKHF_INJECTED.0 == 0 && held_mods() == SEARCH_MODS.load(Ordering::Relaxed) {
+        // In a full-screen app or a game the shortcut is theirs (Minecraft
+        // sprints and jumps with Ctrl+Space): let it through untouched.
+        if vk != 0
+            && down
+            && k.vkCode == vk
+            && k.flags.0 & LLKHF_INJECTED.0 == 0
+            && held_mods() == SEARCH_MODS.load(Ordering::Relaxed)
+            && !leave_to_app()
+        {
             COMBO.store(true, Ordering::Relaxed);
             let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
             let _ = PostMessageW(Some(target), SEARCH_MSG.load(Ordering::Relaxed) as u32, WPARAM(0), LPARAM(0));

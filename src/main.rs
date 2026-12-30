@@ -558,6 +558,7 @@ fn register_hotkeys(c: &Config) -> Vec<String> {
     // (ahead of other apps); register it with Windows only as a fallback.
     let hooked = HOOKED.with(|h| h.get());
     keys::set_search_hotkey(if hooked { c.hotkey_search.as_ref().map(|h| (h.mods, h.vk)) } else { None });
+    keys::set_leave_games(c.search_leave_games);
     for (id, hk) in [(HK_SEARCH, &c.hotkey_search), (HK_ARRANGE, &c.hotkey_arrange), (HK_TASKBAR, &c.hotkey_taskbar)] {
         if id == HK_SEARCH && hooked {
             continue;
@@ -1048,6 +1049,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_HOTKEY => {
             match wp.0 as i32 {
+                // (Without the hook a game can't get the shortcut back, but
+                // at least search doesn't open over it.)
+                HK_SEARCH if !search::is_visible() && keys::leave_to_app() => {}
                 HK_SEARCH => {
                     if search::is_visible() {
                         search::hide();

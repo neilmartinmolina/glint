@@ -20,7 +20,7 @@ Only one Glint runs at a time, and the newest wins. Updating keeps the version b
 fallback: if a new version crashes while starting (or twice in ten minutes), Glint goes back to it
 until a newer one arrives or you choose Try again in Settings › About.
 
-## What it does (v0.5.11)
+## What it does (v0.5.12)
 
 - **The dock:** a centered bar at the bottom, Mac style. Settings › Dock look sets its width, the
   space around its icons, magnify on hover, smooth resizing and how the clock stacks:

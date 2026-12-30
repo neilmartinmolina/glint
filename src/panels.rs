@@ -33,6 +33,7 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
+    "Ctrl+Space belongs to your game: in full-screen apps and in games that fill the screen (like Minecraft), the search shortcut goes to the game. Change it in Settings \u{203A} Search.",
     "Sound output now goes one level deeper: open a speaker or headset to set its volume and each app's volume and mute on it, with live levels. \u{201C}Play on\u{201D} sends an app to another output.",
     "Glint's menus have submenus: right-click the start button for Windows' tools and Shut down or sign out, an app for its recent files and windows, and the clock for its layout.",
     "A snappier dock: start, ^, the status icons and the clock open as you press, animations follow your screen's refresh, and the dock wakes up less often.",
@@ -377,6 +378,12 @@ fn settings_rows(section: usize, c: &Config) -> Vec<Row> {
             }
             vec![
                 row("search_url", "Search the web with", "Where searches from the start menu open, in Dungaw", Control::Choice(engines, c.search_url.clone())),
+                row(
+                    "search_leave_games",
+                    "Leave the shortcut to games",
+                    "In full-screen apps and games (like Minecraft) the search shortcut goes to the game",
+                    Control::Toggle(c.search_leave_games),
+                ),
                 button("Recents", "What you opened from the start menu, shown below Dungaw and Pane", "Clear", Action::ClearRecents),
             ]
         }

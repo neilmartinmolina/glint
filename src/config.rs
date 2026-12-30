@@ -107,6 +107,9 @@ pub struct Config {
     pub start_at_login: bool,
     pub fast_startup: bool,
     pub search_url: String,
+    /// Leave the search shortcut to full-screen apps and games (Ctrl+Space
+    /// is sprint and jump in Minecraft).
+    pub search_leave_games: bool,
     pub hotkey_search: Option<Hotkey>,
     pub hotkey_arrange: Option<Hotkey>,
     pub hotkey_taskbar: Option<Hotkey>,
@@ -203,6 +206,10 @@ fast_startup = false
 
 # Web searches open in Dungaw at this address; {q} becomes what you typed.
 search_url = https://duckduckgo.com/?q={q}
+
+# Leave the search shortcut to full-screen apps and games (Minecraft and
+# other games that fill the screen get Ctrl+Space themselves).
+search_leave_games = true
 
 # Hotkeys: combine Ctrl, Alt, Shift, Win with a letter, digit, F1-F24,
 # Space, Enter, Tab or ` (backquote).
@@ -409,6 +416,7 @@ pub fn set(c: &mut Config, key: &str, value: &str) -> Option<bool> {
             true
         }
         "start_at_login" => boolean(&value).map(|v| c.start_at_login = v).is_some(),
+        "search_leave_games" => boolean(&value).map(|v| c.search_leave_games = v).is_some(),
         "fast_startup" => boolean(&value).map(|v| c.fast_startup = v).is_some(),
         "search_url" => {
             let ok = value.starts_with("http") && value.contains("{q}");
@@ -525,6 +533,7 @@ fn parse_defaults() -> Config {
         start_at_login: true,
         fast_startup: false,
         search_url: "https://duckduckgo.com/?q={q}".into(),
+        search_leave_games: true,
         hotkey_search: parse_hotkey("Ctrl+Space"),
         hotkey_arrange: parse_hotkey("Ctrl+Alt+A"),
         hotkey_taskbar: parse_hotkey("Ctrl+Alt+B"),
