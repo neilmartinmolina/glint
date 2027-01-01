@@ -33,6 +33,7 @@ pub const REPO_URL: &str = "https://github.com/neilmartinmolina/glint";
 
 /// What changed in this version, for the What's new page.
 const WHATS_NEW: &[&str] = &[
+    "Every volume slider in quick settings has its own card: scroll over an app's card to change just that app, and a bubble shows the level as you change it.",
     "Ctrl+Space belongs to your game: in full-screen apps and in games that fill the screen (like Minecraft), the search shortcut goes to the game. Change it in Settings \u{203A} Search.",
     "Sound output now goes one level deeper: open a speaker or headset to set its volume and each app's volume and mute on it, with live levels. \u{201C}Play on\u{201D} sends an app to another output.",
     "Glint's menus have submenus: right-click the start button for Windows' tools and Shut down or sign out, an app for its recent files and windows, and the clock for its layout.",

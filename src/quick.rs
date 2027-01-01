@@ -42,6 +42,9 @@ const WM_QUICK_WIFI: u32 = WM_APP + 45;
 const TIMER_WIFI: usize = 1;
 /// The output page's levels, ten times a second while it's open.
 const TIMER_LEVELS: usize = 2;
+/// Hides the level bubble a moment after the last change.
+const TIMER_BUBBLE: usize = 3;
+const BUBBLE_MS: u32 = 1100;
 /// The audio worker read an output's page.
 const WM_QUICK_DEVICE: u32 = WM_APP + 47;
 
@@ -63,6 +66,8 @@ const HOT: COLORREF = COLORREF(56 | (52 << 8) | (46 << 16));
 const HOT_ON: COLORREF = COLORREF(255 | (190 << 8) | (92 << 16));
 const ON_EDGE: COLORREF = COLORREF(200 | (138 << 8) | (44 << 16));
 const PANEL_BG: COLORREF = COLORREF(19 | (18 << 8) | (21 << 16));
+/// A slider card under the pointer.
+const CARD_HOT: COLORREF = COLORREF(30 | (29 << 8) | (34 << 16));
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tile {
@@ -150,7 +155,9 @@ impl Item {
         match self {
             Item::Header(_) => 30.0,
             Item::Note(_) => 40.0,
-            Item::App(_) => 62.0,
+            // Each slider sits in its own card, with a little room between.
+            Item::App(_) => 70.0,
+            Item::DeviceVolume => 58.0,
             _ => PAGE_ROW,
         }
     }
@@ -210,6 +217,9 @@ struct Quick {
     /// A Glint menu (Play on) is open over the panel: losing focus to it
     /// doesn't close the panel.
     in_menu: bool,
+    /// The level just set (slider, value, when), shown in a bubble over the
+    /// slider's knob for a moment, as Windows does.
+    bubble: Option<(Slider, f32)>,
     /// App icons on the output page, by app key.
     app_icons: std::collections::HashMap<String, Option<crate::icons::Icon>>,
 }
@@ -280,6 +290,7 @@ pub fn create(hinst: HINSTANCE) {
                 device: None,
                 level_reads: 0,
                 in_menu: false,
+                bubble: None,
                 app_icons: std::collections::HashMap::new(),
             })
         });
@@ -349,7 +360,9 @@ pub fn hide() {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = KillTimer(Some(hwnd), TIMER_WIFI);
         let _ = KillTimer(Some(hwnd), TIMER_LEVELS);
+        let _ = KillTimer(Some(hwnd), TIMER_BUBBLE);
     }
+    with(|q| q.bubble = None);
     crate::dock::popups_changed();
     util::trim_memory();
 }
@@ -667,14 +680,16 @@ fn geo(hwnd: HWND, q: &Quick) -> Geo {
                     Item::Output(_) => g.buttons.push((Hit::Open(row_index), RECT { left: r.right - px(40.0), ..r })),
                     Item::MakeDefault => g.buttons.push((Hit::MakeDefault, r)),
                     Item::DeviceVolume => {
-                        g.buttons.push((Hit::DevMute, RECT { left: r.left + px(6.0), right: r.left + px(42.0), ..r }));
-                        g.tracks.push((Slider::Device, RECT { left: r.left + px(52.0), right: r.right - px(18.0), ..r }));
+                        let c = card(r, s);
+                        g.buttons.push((Hit::DevMute, RECT { left: c.left + px(6.0), right: c.left + px(42.0), ..c }));
+                        g.tracks.push((Slider::Device, RECT { left: c.left + px(52.0), right: c.right - px(18.0), ..c }));
                     }
                     Item::App(n) => {
-                        let mid = r.top + px(30.0);
-                        g.buttons.push((Hit::AppMute(n), RECT { left: r.left + px(6.0), top: r.top + px(8.0), right: r.left + px(42.0), bottom: r.bottom - px(8.0) }));
-                        g.buttons.push((Hit::PlayOn(n), RECT { left: r.right - px(118.0), top: r.top + px(4.0), right: r.right - px(6.0), bottom: mid }));
-                        g.tracks.push((Slider::App(n), RECT { left: r.left + px(52.0), top: mid, right: r.right - px(18.0), bottom: r.bottom }));
+                        let c = card(r, s);
+                        let mid = c.top + px(30.0);
+                        g.buttons.push((Hit::AppMute(n), RECT { left: c.left + px(6.0), top: c.top + px(8.0), right: c.left + px(42.0), bottom: c.bottom - px(8.0) }));
+                        g.buttons.push((Hit::PlayOn(n), RECT { left: c.right - px(118.0), top: c.top + px(4.0), right: c.right - px(6.0), bottom: mid }));
+                        g.tracks.push((Slider::App(n), RECT { left: c.left + px(52.0), top: mid, right: c.right - px(18.0), bottom: c.bottom - px(2.0) }));
                     }
                     _ => {}
                 }
@@ -799,6 +814,7 @@ fn set_slider_at(hwnd: HWND, which: Slider, x: i32) {
         return;
     };
     let t = ((x - track.left) as f32 / (track.right - track.left).max(1) as f32).clamp(0.0, 1.0);
+    show_bubble(hwnd, which, t);
     match which {
         Slider::Brightness => brightness::set((t * 100.0).round() as u8),
         Slider::Volume => {
@@ -833,6 +849,39 @@ fn set_slider_at(hwnd: HWND, which: Slider, x: i32) {
     }
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// A row's card: the row with a little space above and below.
+fn card(r: RECT, s: f32) -> RECT {
+    let g = (3.0 * s).round() as i32;
+    RECT { top: r.top + g, bottom: r.bottom - g, ..r }
+}
+
+/// The card (slider) the pointer is over on an output's page: the output
+/// itself (None inside) or app n; nothing when it's between cards.
+fn card_at(hwnd: HWND, x: i32, y: i32) -> Option<Option<usize>> {
+    let s = scale_of(hwnd);
+    with(|q| {
+        let g = geo(hwnd, q);
+        g.rows.iter().find_map(|(r, it)| {
+            let c = card(*r, s);
+            let inside = x >= c.left && x < c.right && y >= c.top && y < c.bottom;
+            match it {
+                Item::DeviceVolume if inside => Some(None),
+                Item::App(n) if inside => Some(Some(*n)),
+                _ => None,
+            }
+        })
+    })
+    .flatten()
+}
+
+/// Shows `value` in a bubble over `slider`'s knob for a moment.
+fn show_bubble(hwnd: HWND, slider: Slider, value: f32) {
+    with(|q| q.bubble = Some((slider, value.clamp(0.0, 1.0))));
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_BUBBLE, BUBBLE_MS, None);
     }
 }
 
@@ -1397,18 +1446,13 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
             let mut pt = windows::Win32::Foundation::POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);
-            let hit = hit_test(hwnd, pt.x, pt.y);
-            let on_brightness = matches!(hit, Some(Hit::Brightness));
-            // On an output's page the wheel turns what it's over: an app, or
-            // the output itself.
-            let app = match hit {
-                Some(Hit::AppVolume(n) | Hit::AppMute(n) | Hit::PlayOn(n)) => Some(n),
-                _ => None,
-            };
-            if with(|q| q.page) == Some(Page::Device) {
+            // The wheel turns only the slider whose card it's over; between
+            // cards it does nothing.
+            let page = with(|q| q.page).unwrap_or(Page::Main);
+            if page == Page::Device {
                 let step = notches * 0.04;
-                match app {
-                    Some(n) => {
+                match card_at(hwnd, pt.x, pt.y) {
+                    Some(Some(n)) => {
                         let mut change = None;
                         if let Some(id) = edit_device(|d| {
                             if let Some(a) = d.apps.get_mut(n) {
@@ -1418,11 +1462,12 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                             }
                         }) {
                             if let Some((key, v)) = change {
+                                show_bubble(hwnd, Slider::App(n), v);
                                 crate::mixer::set_app_volume(id, key, v);
                             }
                         }
                     }
-                    None => {
+                    Some(None) => {
                         let mut level = None;
                         if let Some(id) = edit_device(|d| {
                             let v = (d.volume.unwrap_or(0.0) + step).clamp(0.0, 1.0);
@@ -1431,19 +1476,35 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                             level = Some(v);
                         }) {
                             if let Some(v) = level {
+                                show_bubble(hwnd, Slider::Device, v);
                                 crate::mixer::set_device_volume(id, v);
                                 crate::dock::status_changed();
                             }
                         }
                     }
+                    None => {}
                 }
-            } else if on_brightness {
-                if let Some(l) = brightness::level() {
-                    brightness::set((l as f32 + notches * 5.0).clamp(0.0, 100.0) as u8);
+            } else if page == Page::Main {
+                // Main page: the brightness row or the volume row.
+                let (bright_row, vol_row) = with(|q| {
+                    let g = geo(hwnd, q);
+                    let row = |t: RECT| RECT { left: g.block.left, right: g.block.right, ..t };
+                    (g.bright_track.map(row), row(g.vol_track))
+                })
+                .unwrap_or_default();
+                let inside = |r: &RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+                if bright_row.as_ref().is_some_and(inside) {
+                    if let Some(l) = brightness::level() {
+                        let v = (l as f32 + notches * 5.0).clamp(0.0, 100.0);
+                        brightness::set(v as u8);
+                        show_bubble(hwnd, Slider::Brightness, v / 100.0);
+                    }
+                } else if inside(&vol_row) {
+                    status::change_volume(notches * 0.02);
+                    let v = with(|q| q.status.volume.unwrap_or(0.0)).unwrap_or(0.0);
+                    show_bubble(hwnd, Slider::Volume, (v + notches * 0.02).clamp(0.0, 1.0));
+                    crate::dock::status_changed();
                 }
-            } else {
-                status::change_volume(notches * 0.02);
-                crate::dock::status_changed();
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
@@ -1494,6 +1555,17 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             crate::dock::status_changed();
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == TIMER_BUBBLE => {
+            let _ = KillTimer(Some(hwnd), TIMER_BUBBLE);
+            // Still dragging: keep it until the drag ends.
+            if with(|q| q.dragging.is_none()).unwrap_or(true) {
+                with(|q| q.bubble = None);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else {
+                SetTimer(Some(hwnd), TIMER_BUBBLE, BUBBLE_MS, None);
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_LEVELS => {
             let next = with(|q| {
                 if q.page != Page::Device {
@@ -1525,9 +1597,11 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         }
                     }
                 });
-                let rows = with(|q| items(q).len()).unwrap_or(0);
-                let shown = with(|q| geo(hwnd, q).rows.len()).unwrap_or(0);
-                if rows != shown {
+                // Grow or shrink to fit (apps come and go).
+                let want = with(|q| (height(q) * scale_of(hwnd)).round() as i32).unwrap_or(0);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                if want != rc.bottom {
                     resize(hwnd);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1918,13 +1992,16 @@ unsafe fn paint(hwnd: HWND) {
                         }
                         Item::DeviceVolume => {
                             let Some(d) = device.as_ref() else { continue };
-                            let mute = RECT { left: r.left + px(6.0), right: r.left + px(42.0), ..r };
+                            let r = &card(r, s);
+                            let card_hot = hot(Hit::DevMute) || hot(Hit::DevVolume);
+                            round_fill(mem, *r, px(10.0), if card_hot { CARD_HOT } else { PANEL_BG });
+                            let mute = RECT { left: r.left + px(6.0), right: r.left + px(42.0), ..*r };
                             if hot(Hit::DevMute) {
                                 round_fill(mem, RECT { top: r.top + px(4.0), bottom: r.bottom - px(4.0), ..mute }, px(8.0), HOT);
                             }
                             let (cx, cy) = ((mute.left + mute.right) as f32 / 2.0, (mute.top + mute.bottom) as f32 / 2.0);
                             crate::sysicons::speaker(mem, cx, cy, 20.0 * s, d.volume, d.muted, if d.muted { DIM } else { TEXT }, LINE);
-                            let track = RECT { left: r.left + px(52.0), right: r.right - px(18.0), ..r };
+                            let track = RECT { left: r.left + px(52.0), right: r.right - px(18.0), ..*r };
                             match d.volume {
                                 Some(v) => slider(mem, track, v, s, if d.muted { DIM } else { ACCENT }),
                                 None => text_at(mem, "No volume control", track, f.small, DIM, DT_LEFT),
@@ -1939,10 +2016,9 @@ unsafe fn paint(hwnd: HWND) {
                         }
                         Item::App(n) => {
                             let Some(a) = device.as_ref().and_then(|d| d.apps.get(*n)) else { continue };
+                            let r = &card(r, s);
                             let row_hot = [Hit::AppMute(*n), Hit::AppVolume(*n), Hit::PlayOn(*n)].iter().any(|h| hot(*h));
-                            if row_hot {
-                                round_fill(mem, r, px(8.0), HOT);
-                            }
+                            round_fill(mem, *r, px(10.0), if row_hot { CARD_HOT } else { PANEL_BG });
                             // Icon (click to mute), dimmed when silent or muted.
                             let icon_box = RECT { left: r.left + px(6.0), top: r.top + px(8.0), right: r.left + px(42.0), bottom: r.bottom - px(8.0) };
                             if hot(Hit::AppMute(*n)) {
@@ -1974,7 +2050,7 @@ unsafe fn paint(hwnd: HWND) {
                                 let routed = a.routed_to.as_ref().and_then(|t| outs.iter().find(|o| &o.id == t)).map(|o| o.name.clone());
                                 let text_r = RECT { right: po.right - px(22.0), ..po };
                                 text_at(mem, routed.as_deref().unwrap_or("Play on"), text_r, f.small, if routed.is_some() { ACCENT } else { DIM }, DT_RIGHT | DT_END_ELLIPSIS);
-                                text_at(mem, glyphs::CARET_DOWN, RECT { left: po.right - px(22.0), ..po }, f.small, if routed.is_some() { ACCENT } else { DIM }, DT_CENTER);
+                                text_at(mem, glyphs::CARET_DOWN, RECT { left: po.right - px(22.0), ..po }, f.caret, if routed.is_some() { ACCENT } else { DIM }, DT_CENTER);
                             }
                             let track = RECT { left: r.left + px(52.0), top: mid, right: r.right - px(18.0), bottom: r.bottom - px(4.0) };
                             slider(mem, track, a.volume, s, if a.muted { DIM } else { ACCENT });
@@ -2032,6 +2108,26 @@ unsafe fn paint(hwnd: HWND) {
             round_fill(mem, g.gear, px(8.0), HOT);
         }
         text_at(mem, glyphs::GEAR_SIX, g.gear, f.icon, TEXT, DT_CENTER);
+
+        // The level just set, in a bubble over the knob (like Windows').
+        if let Some((which, value)) = q.bubble {
+            let track = match which {
+                Slider::Brightness => g.bright_track,
+                Slider::Volume => (q.page == Page::Main).then_some(g.vol_track),
+                other => g.tracks.iter().find(|(t, _)| *t == other).map(|(_, r)| *r),
+            };
+            if let Some(track) = track {
+                let kx = track.left + ((track.right - track.left) as f32 * value) as i32;
+                let ty = (track.top + track.bottom) / 2;
+                let (bw, bh) = (px(44.0), px(26.0));
+                let left = (kx - bw / 2).clamp(px(4.0), g.w - bw - px(4.0));
+                let bottom = ty - px(12.0);
+                let b = RECT { left, top: bottom - bh, right: left + bw, bottom };
+                round_fill(mem, RECT { left: b.left - 1, top: b.top - 1, right: b.right + 1, bottom: b.bottom + 1 }, px(8.0) + 1, LINE);
+                round_fill(mem, b, px(8.0), BG);
+                text_at(mem, &format!("{}", (value * 100.0).round() as i32), b, f.body, TEXT, DT_CENTER);
+            }
+        }
 
         drop(shapes);
         let _ = BitBlt(hdc, 0, 0, g.w, g.h, Some(mem), 0, 0, SRCCOPY);

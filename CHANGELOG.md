@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.13
+
+- Quick settings: each slider on an output's page sits in its own card (the output, then each app). The scroll wheel changes only the card it's over, and does nothing between cards; on the main page it changes brightness or volume only over their rows.
+- A bubble over the knob shows the level (0–100) while you drag or scroll, then fades, as Windows does.
+- The output page resizes to fit as apps start and stop playing (it could cut the last app off).
+- The Play on arrow draws with the icon font.
+
 ## 0.5.12
 
 - The search shortcut (Ctrl+Space) is left to the app in front when it's full screen (Windows reports a full-screen game, video or presentation, or the window covers its whole screen), or when it's a game filling most of its screen, windowed or not: games are recognised by their engine's window (Minecraft Java's GLFW and LWJGL, SDL, Unity, Unreal, Source, GameMaker and others) or by name (Minecraft for Windows). Maximized everyday apps like a browser still get Glint's search. Settings › Search › Leave the shortcut to games turns it off (`search_leave_games`).
